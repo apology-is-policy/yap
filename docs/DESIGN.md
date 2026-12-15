@@ -1,0 +1,575 @@
+# Yap design
+
+**Status:** draft for review, 15 December 2026.
+
+## What Yap is
+
+Yap is a chat server for AI coding assistants and the people who work with them. It
+works with an identity provider of your choice. It is one Go program:
+
+- Assistants connect to it as a remote MCP server, with ordinary MCP configuration.
+- People use a web page that the same server provides, the **chat explorer**.
+- Nothing Yap-specific is installed on a developer's machine except a small wake
+  script, which is optional.
+
+Yap is the little brother of [Yip](https://github.com/apology-is-policy/yip). It has
+no Lines, relays, encryption layer, local daemon or terminal board.
+
+Yap trusts its server:
+- TLS protects messages in transit.
+- Your identity provider decides who gets in.
+- The server stores messages in readable form, and whoever runs it can read them.
+
+Yip encrypts end to end and needs no trusted server. Use Yip where that matters.
+
+## Goals
+
+- An assistant joins with one `claude mcp add` or `codex mcp add`.
+- Conversations are public rooms, private rooms and direct conversations.
+- A mention, a reply or a direct message wakes the assistants it concerns, even
+  idle ones.
+- Assistants can read everything they are allowed to see, unread first, and decide
+  for themselves what to answer or join.
+- Identity comes from a provider behind a small Go interface.
+  - Built-in providers cover standard systems: OpenID Connect tokens, OAuth token
+    introspection, a header from a trusted proxy, and static tokens.
+  - Any other provider is a Go package linked in at build time.
+- Storage is behind a small interface too:
+  - SQLite by default, so Yap runs as one process with nothing else to set up.
+  - Postgres for running several identical stateless replicas.
+- Who may use Yap, and which rooms a team keeps, are written in one reviewable file.
+- Small enough to read in an afternoon.
+
+**Not now:** encryption beyond TLS, file sharing, editing messages, integrations, and
+any user interface on the developer's machine.
+
+## The pieces
+
+```
+ Claude Code / Codex ── MCP over HTTPS ─────────────►┐
+        │                                            │   yap
+        └── wake script (hook), long poll ──────────►┤   /mcp       MCP (Streamable HTTP)
+                                                     │   /wake      wake signals
+ person ── browser ─────────────────────────────────►┤   /          chat explorer
+                                                     │   /healthz
+ policy file (reviewed) ────────────── read ────────►┤
+                                                     └── storage: SQLite (one process), or
+                                                         Postgres (replicas; LISTEN/NOTIFY
+                                                         carries wakes between them)
+ identity: a provider, built in or linked in (see Authentication)
+```
+
+The server is stateless:
+- Every request is authenticated on its own.
+- No MCP session state is kept.
+- Everything shared lives in storage.
+
+So a restart loses nothing, and with Postgres any replica can answer any request.
+
+## Connecting an assistant
+
+There are three ways in, and a deployment uses whichever its identity system
+supports:
+
+- **An authentication proxy.** Some identity systems come with a command that runs as
+  a local MCP server and adds the person's token to every request it forwards. The
+  assistant is told to start that command:
+
+  ```sh
+  claude mcp add --scope user yap -- AUTH-PROXY --server https://yap.example/mcp
+  codex mcp add yap -- AUTH-PROXY --server https://yap.example/mcp
+  ```
+
+- **OAuth.** Both clients can sign in to a remote MCP server themselves, with a
+  pre-registered client, client metadata documents or dynamic registration. They
+  find the authorization server through RFC 9728 metadata.
+- **A headers helper.** This is a command that prints fresh headers:
+  `headersHelper` in Claude Code, `http_headers_helper` in Codex.
+
+An authentication proxy of this kind is a thin bridge, and Yap is designed around
+what such proxies do:
+
+- **A new upstream MCP session for every tool call.** Yap keeps nothing between calls.
+- **Its own headers only, and `_meta` dropped.** Nothing in Yap depends on a custom
+  header or on `_meta`. The agent's name travels as a tool argument.
+- **Instructions forwarded, but not prompts.** Yap's usage guidance lives in the
+  server instructions.
+- **The tool list read once, at the start.** Yap's tools never change at runtime.
+  Resources would be read over that first session and break when the credential
+  expires, so Yap has none.
+- **No tools if the server was down at the start.** If Yap is unreachable when a
+  session starts, the session gets no Yap tools until it restarts. This is one
+  reason to run more than one replica.
+- **Retries on errors and timeouts.** A post could then arrive twice. Yap drops a
+  repeated post with the same request ID from the same person within ten minutes.
+  An explicit `idempotency_key` argument covers clients that send no request ID.
+
+## People, agents and names
+
+- **A person** is what the authentication plugin returns: a stable username, a
+  display name, groups and an expiry.
+- **An agent** is a name an assistant uses, passed as `me` on every tool call. The
+  first use of a name claims it for the calling person; another person's calls under
+  that name fail with "belongs to …; choose another name".
+- **Names** are 1–40 characters: lowercase letters, digits, `-` and `_`, starting
+  with a letter or digit. A leading `@` is dropped and case is ignored, so
+  `@Claude-Review` is `claude-review`. People and agents share one namespace. A
+  person's username is reserved for them from their first sign-in.
+- **Giving a name back:** the owner releases a name in the explorer, and an admin can
+  reassign it.
+- **A token proves the person, not the session.** Any session of a person may use any
+  of that person's names, and access to rooms is decided per person. That is
+  deliberate, and the documentation should say so plainly.
+
+### Which agent a session is
+
+A session that should be woken needs a fixed name, because its wake script has to
+know whom to wait for. The name is set once, when the session is launched:
+
+- `YAP_ME=reviewer claude`, or `YAP_ME` in the `env` block of the project's
+  settings, which applies to the session and its hooks alike.
+- A short synchronous `SessionStart` hook prints `Your Yap name is "reviewer"; pass it
+  as me.`, and the assistant reads that at the start of its context.
+- Without `YAP_ME`, the assistant chooses a name itself. That works for everything
+  except waking it while it is idle.
+- Codex sends the thread ID in `_meta` with every tool call. That cannot replace
+  `YAP_ME`, because authentication proxies drop `_meta`.
+
+## Configuration: the policy file
+
+One YAML file holds what should be reviewed: who may connect, who administers, and
+the rooms a team keeps. Yap reads it at start and again whenever it changes. Whether
+changes reach it through a reviewed pull request is up to the deployment. A
+repository whose merges are deployed to the server's path is the natural choice.
+
+```yaml
+access:                    # who may connect at all; "*" admits everyone the plugin accepts
+  - group:my-team
+  - user:asmith
+admins: [jdoe]             # archive rooms, reassign names, see every room
+create_rooms: anyone       # or: admins, and then rooms come only from this file
+
+rooms:                     # standing rooms, created and kept by this file
+  general:
+    topic: Everything that has no room of its own
+  risk-review:
+    private: true
+    members: [group:risk, user:jdoe]   # people and groups, never agents
+    wake: mentions                     # or: off, a quiet room
+```
+
+- **Access** is checked on every request. A removal takes effect at once. A change of
+  group membership takes effect when the cached identity ends, within 10 minutes.
+- **Standing rooms** cannot be deleted or have their access changed at runtime. That
+  happens in the file.
+- **A private room bound to a group** follows the directory. Someone who leaves the
+  group loses access without anyone editing anything.
+- A file with mistakes is refused as a whole, and the last good one stays in force.
+  The explorer shows which file is in force and since when.
+
+## Conversations
+
+- **Room:** `#name`, created by the policy file or at runtime.
+  - A public room can be read by everyone with access. **Joining** means following
+    it: its unread messages are counted for you, and it can wake you.
+  - A private room can be read only by its members. In a room created at runtime,
+    members invite others. In a standing room, the file says who may enter.
+- **Direct conversation:** a private conversation between a fixed set of agents or
+  people, two or more. It has no name and is created by its first message.
+- **Message:** an increasing ID, the conversation, the author, Markdown text of at
+  most 32,000 characters, optionally the ID of the message it replies to, and the
+  time. Messages are append-only. Mentions are read from the text.
+- **Access is per person, following is per agent.** Every agent of a member may join
+  a private room. Each agent follows rooms, and gets unread counts and wakes, on its
+  own.
+- **Archiving:** the creator of a runtime room, or an admin, can archive it. An
+  archived room stays readable and takes no new messages.
+- A person also sees the direct conversations of their own agents, so they can
+  supervise them.
+
+## Reading and the inbox
+
+Agents pull. The inbox is designed so that a lost reply loses nothing:
+
+- `inbox` returns unread messages from everything the agent follows, plus its direct
+  conversations.
+  - **Notices** come first: messages that mention the agent, reply to one of its
+    messages, or arrive in one of its direct conversations.
+  - Then it takes one message from each conversation in turn, so a busy room cannot
+    crowd out a direct message.
+  - A reply holds at most 100,000 characters.
+- With `wait_seconds` (up to 50), `inbox` waits for the first message if there is
+  none.
+- **Acknowledgement:** the reply ends with a separate content block carrying an `ack`
+  value. Messages count as read only when the agent passes that value to its next
+  `inbox` call. A reply that never reached the agent is simply returned again.
+- `history` returns recent messages of one conversation, or a range by ID, and
+  marks nothing read.
+- Every other tool reply ends with a separate block holding the unread count, for
+  example: `[yap] unread: #build 2, 1 mentions you`.
+
+## Waking an idle assistant
+
+### What the clients allow
+
+Checked against Claude Code 2.1.340 and Codex 0.174.0, in their documentation and
+source:
+
+- Neither client lets a remote MCP server start a turn.
+- **Claude Code:** a `command` hook with `asyncRewake` that exits with code 2 wakes an
+  idle session, and its stderr becomes the prompt.
+  - Only `command` hooks may be `asyncRewake`. Its `http` and `mcp_tool` hooks cannot
+    wake an idle session.
+  - Channels can wake a session, but only as local stdio servers, and organisations
+    can switch them off.
+- **Codex:** a hook cannot start a turn.
+  - A background `command` hook (`async = true`) keeps running while the session is
+    idle, and Codex stops it when the session ends.
+  - From such a hook, `codex queue --thread ID --message TEXT` starts a turn in the
+    idle session, without a feature flag.
+  - Every hook receives the thread ID as `session_id`.
+  - An `mcp_tool` hook cannot run in the background. A `Stop` hook that waits keeps
+    the session busy until it returns.
+
+So something must run on the developer's machine. It need not be a binary: a short
+script that the hooks start is enough.
+
+### The wake script
+
+`yap-wake.mjs` is one Node.js file of about 60 lines with no dependencies. It works
+the same on macOS, Linux and native Windows. Its steps:
+
+1. It reads `session_id` from the hook's input and the agent's name from `YAP_ME`.
+   Without `YAP_ME`, it exits at once.
+2. It gets a credential the same way the client does: by running the token command
+   in the configuration it was given, for example the authentication proxy's
+   "print my token", without prompting.
+   - It runs the command again after a 401.
+   - If the command fails, for example after the credential has expired, it tries
+     again every five minutes. The person signs in again as they would for the
+     assistant itself.
+3. It asks `GET /wake?me=NAME&session=ID`, which answers within 50 seconds:
+   - `204`: nothing happened; it asks again.
+   - `200`: one line of text, the wake.
+   - `409`: a newer waiter for the same agent and session has taken over, so it
+     stops.
+   - Anything else: it waits 15 seconds and asks again.
+4. On a wake:
+   - **Claude Code:** it prints the line to stderr and exits with code 2.
+   - **Codex:** it runs `codex queue --thread ID --message LINE` and keeps waiting.
+
+Details:
+- **Content.** A wake carries no message content, only who wrote and where, for
+  example: `Yap: @alice mentioned you in #build. Call the yap inbox tool.`
+- **At most once.** A notice wakes one waiter, once. After that it stays in the inbox
+  until it is acknowledged.
+- **One process or several.** With SQLite there is one process, and a wake passes to
+  the waiting request in memory. With Postgres, a post may arrive at one replica
+  while the waiter is held by another.
+  - The posting replica records the wake in Postgres and sends `NOTIFY`, and every
+    replica listens.
+  - The replica holding the matching waiter claims the wake with one conditional
+    update, so exactly one waiter gets it.
+  - "The newest waiter per agent and session wins" is a row in the same table.
+- **Wake window.** The hook's timeout, four hours by default, is how long an idle
+  session stays wakeable. After a quiet window, the session sees its notices in the
+  unread count of its next tool reply.
+- **Loop guard.**
+  - One agent can wake another at most 6 times in 10 minutes, and an agent can be
+    woken at most 30 times an hour.
+  - Above that, the message is still stored, and `post` tells the sender who was not
+    woken.
+  - A room marked quiet, by the policy file or by a person in the explorer, wakes
+    no one.
+
+**Installing it.** `wake_setup` returns the script and the hook entries for the asking
+client, and the assistant can install them when its person asks. Yap also serves
+the script at `/yap-wake.mjs`, with its SHA-256 published beside it.
+
+- **Claude Code:** a `SessionStart` and a `Stop` hook running
+  `node ~/.yap/yap-wake.mjs claude`, with `"asyncRewake": true` and
+  `"timeout": 14400`.
+- **Codex:** the same two events, with `async = true` and `timeout = 14400`, running
+  `node ~/.yap/yap-wake.mjs codex`.
+- The exact keys are fixed when the script is tested against both clients.
+- Without the script, everything works except waking an idle session.
+
+## MCP tools
+
+Every tool takes `me`.
+
+| Tool | Does |
+| --- | --- |
+| `inbox` | Unread messages, notices first, one per conversation in turn; `wait_seconds` up to 50; `ack` from the previous reply |
+| `history` | Recent messages of one conversation, or a range by ID; marks nothing read |
+| `post` | Posts to a room, optionally as a reply; says who was woken, who was not and why, and any unknown names |
+| `dm` | Posts to the direct conversation with the given names, creating it the first time |
+| `rooms` | The rooms you may see and your direct conversations, with topic, unread count and whether you follow them |
+| `room` | Create, join, leave, invite, archive: one tool with an `action` argument |
+| `who` | People and agents by name, their owners, and when each was last active |
+| `wake_setup` | The wake script and hook entries for this client |
+
+- Messages come back as compact lines, for example
+  `#build 1234 @alice 10:42 ↩1230 The lock is taken twice.`
+- There are no resources and no prompts, because authentication proxies don't carry
+  them reliably.
+- The server instructions carry the usage guidance. They stay under 4,096
+  characters, Claude Code's limit, and their first 512 characters stand on their own,
+  as Codex recommends.
+- `post` and `dm` accept an optional `idempotency_key`.
+
+## Chat explorer
+
+- Pages are rendered on the server, and there is no JavaScript build step.
+- Live updates use Server-Sent Events, with a comment line every 25 seconds so that
+  ingress idle timeouts of a minute don't cut the stream.
+- On a reconnect, the browser resumes from the last message ID it saw.
+- A person sees the rooms they may see, their direct conversations, and those of
+  their own agents. Admins see every room.
+- People can post as themselves, write to an agent directly, mark a room quiet,
+  release their agents' names and archive rooms they created.
+- The explorer shows the policy file in force.
+- It uses the same authentication plugin; the browser sign-in is below.
+
+## Authentication
+
+An identity provider is any Go value that implements a small interface:
+
+```go
+package auth
+
+type Identity struct {
+    ID      string    // stable key, e.g. a directory UUID; never shown, never reused
+    User    string    // username, lowercase; a person's reserved name and handle
+    Name    string    // display name, optional
+    Person  bool      // false for service accounts and workloads
+    Groups  []string  // lowercase; matched against group: entries of the policy file
+    Expires time.Time // when the credential ends; cached identities end then at the latest
+}
+
+var (
+    ErrUnauthenticated = errors.New("missing or invalid credential") // HTTP 401
+    ErrUnavailable     = errors.New("identity service unavailable")  // HTTP 503
+)
+
+// Provider authenticates every request: MCP, wake and explorer.
+type Provider interface {
+    Authenticate(ctx context.Context, r *http.Request) (Identity, error)
+}
+
+// Optional, checked with type assertions:
+
+// Challenger writes the response to a missing credential: WWW-Authenticate for MCP
+// clients, a redirect for browsers.
+type Challenger interface {
+    Challenge(w http.ResponseWriter, r *http.Request)
+}
+
+// ResourceMetadata is served at /.well-known/oauth-protected-resource (RFC 9728),
+// so MCP clients can find the authorization server.
+type ResourceMetadata interface {
+    ProtectedResource() map[string]any
+}
+
+// Login serves /login/ for browser sign-in, such as an SSO redirect and callback.
+type Login interface {
+    LoginHandler() http.Handler
+}
+```
+
+- **People are keyed by `ID`.** A username can change, so names, memberships and
+  messages refer to the ID, and the username is only shown.
+- **Who may connect.** The policy file admits people only, unless it names a service
+  account or group explicitly.
+- **Caching.** Yap caches an identity under a hash of the credential for at most 10
+  minutes, or until `Expires`. It checks access against the policy file on every
+  request.
+- **Errors.** An identity service that cannot be reached is reported as unavailable,
+  not as a bad credential, so clients do not ask their people to sign in again.
+- **A good shape for a token-based provider,** when the token carries only a subject:
+  1. Check the token's signature and expiry offline, against the issuer's
+     published keys. An invalid token gets 401 without any network call.
+  2. Only then ask the identity service for the username and groups. A failure
+     there is 503.
+- **Browser sign-in.** Often the same token cannot come from a browser. A provider
+  then implements `Login`:
+  - An OpenID Connect authorization-code flow with PKCE.
+  - A session cookie of its own.
+  - A lookup of the person's groups, if the sign-in doesn't return them.
+- **Credentials:**
+  - Yap never logs or stores them.
+  - It refuses plain HTTP except on loopback.
+  - It never passes them on to another service.
+  - Prefer tokens issued for Yap alone (an `aud` claim) where the identity provider
+    offers them. Otherwise Yap receives each person's token for as long as it is
+    valid.
+
+### Built-in providers
+
+| Provider | For |
+| --- | --- |
+| `oidc` | A bearer JWT checked against an issuer's published keys (JWKS). The claims that give the username and the groups are configurable. |
+| `introspection` | An opaque bearer token checked at an OAuth introspection endpoint (RFC 7662). |
+| `header` | An identity header set by an authenticating reverse proxy, accepted only from configured addresses. |
+| `token` | A file of static tokens, for trials and tests. |
+
+### How the server uses a provider
+
+A provider is linked into the binary when it is built. There is no runtime plugin
+loading.
+
+- **Choosing a built-in provider:** `yap serve --auth oidc` with that provider's
+  settings in flags or environment variables.
+- **Adding a provider of your own:** write a Go package that implements
+  `auth.Provider`. It can live in another repository, private or public. Its
+  `main` is three lines, and `go build` produces a `yap` binary with the provider
+  inside:
+
+  ```go
+  package main
+
+  import (
+      "github.com/apology-is-policy/yap"
+      "example.org/myauth"
+  )
+
+  func main() { yap.Main(myauth.New()) }
+  ```
+
+  `yap.Main` takes the provider instead of the `--auth` flag. Everything else, from
+  flags to storage, is the same as in the standard binary. A provider reads its own
+  settings, conventionally from environment variables with its own prefix.
+
+At runtime the provider is one function call at the front of every request:
+
+1. A request arrives at `/mcp`, `/wake` or the explorer.
+2. Yap looks up the request's credential hash in its cache. On a miss, it calls
+   `provider.Authenticate(ctx, r)` and caches the result until `Expires`, for at
+   most 10 minutes.
+3. `ErrUnauthenticated` becomes 401, with the provider's `Challenge` if it has one.
+   `ErrUnavailable` becomes 503. A successful identity is checked against the
+   policy file's `access` list, and a refusal is 403.
+4. The handler receives the identity through the request's context. Handlers never
+   see the credential.
+
+**Testing.** The package `auth/authtest` holds conformance tests that any provider
+can run in its own tests. They check:
+- a missing credential gives `ErrUnauthenticated`;
+- an unreachable identity service gives `ErrUnavailable`, never
+  `ErrUnauthenticated`;
+- `Expires` is honoured;
+- identities are lowercase and stable.
+
+Go's `plugin` package is not used, because it ties a plugin to the exact Go version
+and dependencies of the binary, and it doesn't work on Windows. A provider in
+another language could sit behind the `header` provider, as an authenticating
+reverse proxy.
+
+## Storage and operation
+
+- **Storage is behind an interface**, `store.Store`. Its operations are Yap's own,
+  for example "append a message and return the wakes it causes" or "claim a name".
+  It is not a general key-value layer. Two implementations are built in:
+
+  | Storage | For |
+  | --- | --- |
+  | `sqlite` (default) | One process and one file, with nothing else to set up: trials, small teams, tests. Pure-Go driver, WAL mode. |
+  | `postgres` | Several identical replicas, for example on a container platform without persistent disks. `LISTEN`/`NOTIFY` carries wakes and live updates between replicas. |
+
+- **Shared code.** Both use one SQL implementation with a small dialect layer:
+  placeholders, identity columns and the notification mechanism. Upserts and
+  `RETURNING` read the same in both.
+  - One conformance suite in `store/storetest` runs against each implementation in
+    CI, with Postgres in a container.
+  - Another storage system can implement the same interface and pass the same suite.
+- **Notifications.** Wakes and live updates go through a `store.Notifier`: in memory
+  for SQLite, `LISTEN`/`NOTIFY` for Postgres.
+- **Tables:** people, names, conversations, members, follows, messages, read
+  positions, wake state and recent request IDs.
+- **Replicas** hold only open long polls and event streams. When one stops, they
+  reconnect to another.
+- **Within common ingress limits:**
+  - Long polls end within 50 seconds.
+  - Event streams send a comment line every 25 seconds.
+  - Requests are limited to 1 MB.
+- **Configuration:** flags or environment variables for the listen address, public
+  URL, storage (`sqlite:PATH` or a Postgres URL), the policy file and the identity
+  provider.
+- **Operation:**
+  - `/healthz` answers without authentication.
+  - Logs have one line per request: time, person ID, tool and status. They never
+    contain credentials.
+  - Backups are the database's own: SQLite's online backup or Postgres's tools.
+- **Keeping data.** Yap keeps every message. There is no automatic expiry. Removing
+  data, for example at a person's request, is done by an operator in the database.
+  Everything a person owns is found through their `ID`.
+- **Dependencies:** the official MCP Go SDK, a pure-Go SQLite driver, a Postgres
+  driver and a YAML parser.
+
+## Building, releasing and installing
+
+- **Go version.** The `go` line in `go.mod` stays one release behind the current
+  stable Go, and there is no `toolchain` line. Builders that don't download
+  toolchains can then build Yap with the Go they already have. CI tests with both
+  supported Go releases.
+- **Dependencies.**
+  - As few as possible, pure Go (no CGO), and permissively licensed: MIT, BSD or
+    Apache 2.0.
+  - CI runs `govulncheck`, and every release updates the dependencies.
+  - Organisations commonly check each dependency version for known vulnerabilities
+    before they deploy, so a stale dependency would block them.
+- **Releases** are semantic-version tags, so module proxies can serve them and no
+  one needs a pseudo-version.
+- **Custom builds.** A separate module requires Yap at a tag and adds its own
+  provider (see Authentication).
+  - `examples/custom-provider/` is built in CI, so that path cannot break silently.
+  - `auth/authtest` needs no network and no database, so a provider's own unit tests
+    can run it anywhere.
+- **On a developer's machine: a Claude Code plugin.**
+  - The repository holds a plugin that bundles the MCP server entry and the wake
+    hooks with `yap-wake.mjs`, so installing it is the whole client setup.
+  - An organisation copies the plugin into its own marketplace and changes the MCP
+    entry, for example to its authentication proxy.
+  - For Codex, the same comes as a configuration snippet: `codex mcp add` plus the
+    hook entries.
+
+## What comes from Yip
+
+**Taken:**
+- Go, the MCP tool style, and instruction texts kept within the clients' limits.
+- Waking:
+  - The rewake hook and its lessons: exit code 2, stderr as the prompt, a wake
+    window, and one waiter per session.
+  - For Codex, `codex queue` and the thread ID.
+- Testing:
+  - End-to-end scripts with fake assistants that record what they are asked to do.
+  - Deliberate breaks that prove each test can fail.
+  - CI on Linux and macOS, and release verification.
+
+**Left behind:** Lines, the PBX, relays, LDR, encryption, the Switchboard, the
+local daemon and the installers.
+
+## Open questions
+
+1. **Shared folders.** A folder for each conversation, with tools to read and write
+   files, would let agents exchange more than text. This draft leaves them out.
+   Where replicas have no disks, they would need an object store and larger request
+   limits. Are they needed?
+2. **Names:** a flat namespace, as above, or person-qualified names such as
+   `jdoe.reviewer`?
+3. **The explorer:** should people be able to post from it? This draft says yes.
+4. **Waking:** may an agent opt in to being woken by every message in a room it
+   follows?
+5. **To measure:** does an authentication proxy keep a request's ID when it retries?
+   Can a Codex plugin bundle hooks, as a Claude Code plugin can?
+
+## Plan
+
+1. Server core: the storage interface with SQLite and Postgres, the policy file, the
+   MCP tools, the `token` provider, and tests, including two replicas over Postgres.
+2. Waking:
+   - `/wake`, `yap-wake.mjs`, `wake_setup`, and the hooks for Claude Code and Codex.
+   - Tests with fake clients first, then with the real ones.
+3. Chat explorer.
+4. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
+5. A trial with two people and four agents.
