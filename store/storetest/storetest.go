@@ -872,13 +872,20 @@ func testEvents(t *testing.T, s store.Store) {
 	// A subscriber that falls behind gets EvResync instead of blocking anyone.
 	slow, cancelSlow := s.Events().Subscribe()
 	defer cancelSlow()
-	for i := 0; i < 200; i++ {
+	probe, cancelProbe := s.Events().Subscribe()
+	defer cancelProbe()
+	for range 2*cap(slow) + 10 {
 		ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "flood"}))
 	}
-	// The flood overflowed the subscriber's buffer. By the time "after"
-	// arrives, it must have been told with EvResync. Where events arrive
-	// asynchronously, as through Postgres, EvResync may come while the
-	// subscriber is still draining the flood; else it comes with "after".
+	// Where events arrive later and in parts, as by polling or through
+	// Postgres, slow could keep up if it were drained while they arrive. So
+	// it is drained only once the probe has seen a marker published after the
+	// flood: by then every flood event has been offered to slow, more than
+	// its buffer holds, and it has fallen behind.
+	awaitMarker(t, s, probe)
+	// By the time "after" arrives, slow must have been told with EvResync.
+	// Where events arrive later, EvResync may come while slow is still
+	// draining the flood; else it comes with "after".
 	resynced := false
 	for quiet := false; !quiet; {
 		select {
@@ -905,6 +912,30 @@ func testEvents(t *testing.T, s store.Store) {
 	}
 	if !resynced {
 		t.Fatal("a subscriber that fell behind got no EvResync")
+	}
+}
+
+// awaitMarker publishes a marker and waits until ch has delivered one, which
+// means that every event published before it has been offered to every
+// subscriber. If ch itself was full and lost the marker, another follows.
+func awaitMarker(t *testing.T, s store.Store, ch <-chan store.Event) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "marker"}))
+		for wait := time.After(time.Second); ; {
+			select {
+			case ev := <-ch:
+				if ev.Kind == store.EvNotice && ev.Name == "marker" {
+					return
+				}
+				continue
+			case <-wait:
+			case <-deadline:
+				t.Fatal("no marker arrived")
+			}
+			break
+		}
 	}
 }
 
