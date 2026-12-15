@@ -388,11 +388,16 @@ func TestExplorerSide(t *testing.T) {
 	e.ok("bob", "post", map[string]any{"me": "bot", "room": "general", "text": "@alice have a look"})
 	names := alice.page("/names")
 	has(t, names, `href="/r/general"`, `title="Everything"`, `<span class="at" title="Mentions of you">@1</span>`,
-		`href="/r/risk"`, `<span class="mk">private</span>`, `<span class="mk">quiet</span>`, `class="sh">Direct`)
-	// Posting returns to the room, and opening it marks the mention seen.
+		`href="/r/risk"`, `<span class="mk">private</span>`, `<span class="mk">quiet</span>`, `class="sh">Direct`,
+		`active <time datetime="`)
+	// Times carry their instant, for the script to show in the viewer's zone.
+	has(t, alice.page("/"), `<time class="t" datetime="`)
+	// Posting returns to the room, and opening it marks the mention seen,
+	// so the room's own page does not count it.
 	_, gen := alice.post("/r/general/post", url.Values{"text": {"looking"}})
 	has(t, gen, `class="item on" href="/r/general"`, `aria-current="page"`, `<article class="msg me"`,
 		`<span class="mention me">@alice</span>`, "agent of @bob", `<article class="msg person"`)
+	hasNot(t, gen, `title="Mentions of you"`)
 	hasNot(t, alice.page("/names"), `title="Mentions of you"`)
 	hasNot(t, e.signIn("bob").page("/policy"), `href="/r/risk"`)
 	has(t, e.signIn("carol").page("/policy"), `href="/r/risk"`)

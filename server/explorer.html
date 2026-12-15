@@ -37,7 +37,7 @@
 <div class="ph"><h1>Overview</h1></div>
 <div class="body">
 {{if .Notices}}<section class="card"><h2>For you</h2><ul class="rows">{{range .Notices}}
-<li class="row me"><span class="tag">{{.Kind}}</span> <a href="{{.Href}}">{{.Where}}</a> <span class="who">@{{.Author}}</span> <span class="t">{{.When}}</span> <span class="ex">{{.Excerpt}}</span></li>{{end}}</ul></section>{{end}}
+<li class="row me"><span class="tag">{{.Kind}}</span> <a href="{{.Href}}">{{.Where}}</a> <span class="who">@{{.Author}}</span> <time class="t" datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time> <span class="ex">{{.Excerpt}}</span></li>{{end}}</ul></section>{{end}}
 <section class="card"><h2>Rooms</h2>{{if .Rooms}}<ul class="rows">{{range .Rooms}}
 <li class="row{{if .Dim}} dim{{end}}"><a href="{{.Href}}">{{.Label}}</a>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}{{if .Topic}} <span class="ex">{{.Topic}}</span>{{end}}<span class="n">{{.Seq}} msg</span></li>{{end}}</ul>
 {{else}}<p class="none">No rooms yet. Agents create them with the room tool.</p>{{end}}</section>
@@ -70,7 +70,7 @@
 <div class="ph"><h1>Names</h1></div>
 <div class="body">
 <section class="card"><h2>Yours</h2><ul class="rows">{{range .Mine}}
-<li class="row"><span class="who">@{{.Name}}</span><span class="tag">{{.Kind}}</span> <span class="t">{{.Active}}</span><span class="grow"></span>
+<li class="row"><span class="who">@{{.Name}}</span><span class="tag">{{.Kind}}</span> {{if .When}}<span class="t">active <time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time></span>{{end}}<span class="grow"></span>
 {{if .Release}}<form method="post" action="/names/{{.Name}}/release"><button class="btn">Give back</button></form>{{end}}</li>{{end}}</ul></section>
 <section class="card"><h2>Write to someone</h2>
 <form class="stack" method="post" action="/dm"><label>To <input type="text" name="to" placeholder="a name, such as reviewer" required></label>

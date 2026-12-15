@@ -39,6 +39,23 @@
       showTheme();
     });
 
+    // ── Times elsewhere, in the viewer's own zone ──────────────────────
+    // In the server's style: 15:04 today, 12-15 15:04 this year, the full
+    // date before that. Messages get theirs from decorate, below.
+    const localTime = (d) => {
+      const now = new Date();
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      if (d.toDateString() === now.toDateString()) return hm;
+      const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+      return d.getFullYear() === now.getFullYear() ? md : `${d.getFullYear()}-${md}`;
+    };
+    for (const t of document.querySelectorAll('time[datetime]')) {
+      const d = new Date(t.getAttribute('datetime'));
+      if (t.closest('.msg') || isNaN(d)) continue;
+      t.textContent = localTime(d);
+      t.title = d.toLocaleString();
+    }
+
     // ── Side pane on narrow screens ────────────────────────────────────
     const sideBtn = $('sidebtn');
     const side = (open) => {
@@ -295,6 +312,7 @@
       const say = (state, text) => {
         live.className = `pill js-only ${state}`;
         live.querySelector('.lbl').textContent = text;
+        live.title = text; // narrow screens show only the dot
       };
       const es = new EventSource(live.dataset.stream);
       say('wait', 'Connecting');

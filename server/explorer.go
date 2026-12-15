@@ -197,7 +197,10 @@ func (s *Server) page(r *http.Request, v *viewer, title, where string, active in
 	}
 	mentions := map[int64]int{}
 	for _, n := range ns {
-		mentions[n.Conv]++
+		// The open conversation's notices are seen with this page.
+		if n.Conv != active {
+			mentions[n.Conv]++
+		}
 	}
 	item := func(c store.Conversation, t []string) sideItem {
 		it := sideItem{Href: convHref(c), Label: label(c), Topic: c.Topic, Conv: c.ID, Seq: c.LastSeq, Tags: t,
@@ -346,7 +349,7 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 		mv.people[m.Person] = h
 	}
 	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, Seq: m.Seq, Author: m.Author, When: mv.s.when(m.At),
-		Full: m.At.UTC().Format(time.RFC3339), Text: rich(m.Text, mv.me),
+		Full: stamp(m.At), Text: rich(m.Text, mv.me),
 		ForMe: slices.Contains(name.Mentions(m.Text), mv.me)}
 	if h != "" && h != m.Author {
 		v.Owner = h
@@ -378,7 +381,7 @@ func excerpt(s string, n int) string {
 
 func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 	ctx := r.Context()
-	type noticeView struct{ Kind, Where, Href, Author, When, Excerpt string }
+	type noticeView struct{ Kind, Where, Href, Author, When, Full, Excerpt string }
 	b, err := s.page(r, v, "Overview", "Overview", 0)
 	if err != nil {
 		s.fail(w, err)
@@ -405,10 +408,14 @@ func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 			continue
 		}
 		data.Notices = append(data.Notices, noticeView{Kind: kindLabel(n.Kind), Where: label(conv),
-			Href: convHref(conv) + "#m" + strconv.FormatInt(n.ID, 10), Author: n.Author, When: s.when(n.At), Excerpt: excerpt(n.Text, 120)})
+			Href: convHref(conv) + "#m" + strconv.FormatInt(n.ID, 10), Author: n.Author, When: s.when(n.At), Full: stamp(n.At), Excerpt: excerpt(n.Text, 120)})
 	}
 	s.render(w, "home", data)
 }
+
+// stamp is a time as the page's script reads it, to show it in the
+// viewer's own zone.
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 
 func convHref(c store.Conversation) string {
 	if c.Kind == store.Room {
@@ -673,8 +680,8 @@ func (s *Server) xNames(w http.ResponseWriter, r *http.Request, v *viewer) {
 		return
 	}
 	type mine struct {
-		Name, Kind, Active string
-		Release            bool
+		Name, Kind, When, Full string
+		Release                bool
 	}
 	type other struct{ Name, About string }
 	data := struct {
@@ -689,8 +696,11 @@ func (s *Server) xNames(w http.ResponseWriter, r *http.Request, v *viewer) {
 	people := map[string]store.Person{}
 	for _, n := range all {
 		if n.Owner == v.person.ID {
-			data.Mine = append(data.Mine, mine{Name: n.Name, Kind: n.Kind, Active: "active " + s.when(n.LastActive),
-				Release: n.Kind == store.KindAgent})
+			m := mine{Name: n.Name, Kind: n.Kind, Release: n.Kind == store.KindAgent}
+			if !n.LastActive.IsZero() {
+				m.When, m.Full = s.when(n.LastActive), stamp(n.LastActive)
+			}
+			data.Mine = append(data.Mine, m)
 		}
 		p, ok := people[n.Owner]
 		if !ok {

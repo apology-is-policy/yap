@@ -130,6 +130,10 @@ html:not(.js) .js-only { display: none !important; }
 }
 
 .rail form { margin: 0; display: flex; }
+/* Only the context gives way when the rail is short of room. */
+.rail > * { flex: none; }
+.rail > .ctx { flex: 0 1 auto; }
+.rail > .grow { flex: 1 1 0; }
 
 .brand {
   display: inline-flex;
@@ -569,7 +573,12 @@ body.solo .brand { margin-bottom: 14px; }
   html.js body.side-open .side { display: block; }
   html:not(.js) .frame { grid-template-rows: auto minmax(0, 1fr); }
   html:not(.js) .side { max-height: 30vh; }
-  .whoami, .sep.wm { display: none; }
+  /* The rail keeps what is needed to move around; the pane header names
+     the page, and the dot alone shows the stream. */
+  .rail { padding: 0 6px 0 10px; }
+  .brand { font-size: 0; gap: 0; margin-right: 8px; }
+  .rail .ctx, .rail .sep, .whoami, #theme .lbl, #live .lbl { display: none; }
+  .status .sr { display: none; }
   .ph .topic { display: none; }
   .jump { bottom: 140px; }
 }
