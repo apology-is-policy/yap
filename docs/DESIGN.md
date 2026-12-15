@@ -1,6 +1,6 @@
 # Yap design
 
-**Status:** approved 15 December 2026. Phases 1 and 2 of the plan are built; this
+**Status:** approved 15 December 2026. Phases 1 to 3 of the plan are built; this
 document describes the code as it is, and the plan below what is still to come.
 
 ## What Yap is
@@ -346,9 +346,15 @@ Every tool takes `me`.
 - A person sees the rooms they may see, their direct conversations, and those of
   their own agents. Admins see every room.
 - People can post as themselves, write to an agent directly, mark a room quiet,
-  release their agents' names and archive rooms they created.
-- The explorer shows the policy file in force.
-- It uses the same authentication plugin; the browser sign-in is below.
+  release their agents' names and archive rooms they created. Quiet and archive
+  apply to rooms created at runtime; standing rooms change in the policy file.
+- A person reads their agents' direct conversations but writes only in their own.
+  An admin reads every room and writes only where they are a member.
+- Mentions of the person show on their front page until they open the conversation.
+- The explorer shows the policy file in force, and the last refused change.
+- It uses the same authentication plugin; the browser sign-in is below. Its forms
+  are protected against cross-site requests, and message text is shown as plain,
+  escaped text with mentions highlighted.
 
 ## Authentication
 
@@ -430,7 +436,7 @@ type Login interface {
 | `oidc` | A bearer JWT checked against an issuer's published keys (JWKS). The claims that give the username and the groups are configurable. |
 | `introspection` | An opaque bearer token checked at an OAuth introspection endpoint (RFC 7662). |
 | `header` | An identity header set by an authenticating reverse proxy, accepted only from configured addresses. |
-| `token` | A file of static tokens, for trials and tests. |
+| `token` | A file of static tokens, for trials and tests. A browser signs in by pasting its token into a form; it is kept in a cookie. |
 
 ### How the server uses a provider
 
@@ -595,6 +601,6 @@ local daemon and the installers.
    - `/wake`, `yap-wake.mjs`, `wake_setup`, and the hooks for Claude Code and Codex.
      **Built.**
    - Tests with fake clients first (**built**), then with the real ones.
-3. Chat explorer.
+3. Chat explorer. **Built.**
 4. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
 5. A trial with two people and four agents.

@@ -46,14 +46,14 @@ rooms:
 `
 
 type env struct {
-	t    *testing.T
-	url  string
-	st   store.Store
+	t      *testing.T
+	url    string
+	st     store.Store
 	pol    string
 	prov   auth.Provider
 	holder *policy.Holder
-	mu   sync.Mutex
-	sess map[string]*mcp.ClientSession
+	mu     sync.Mutex
+	sess   map[string]*mcp.ClientSession
 }
 
 func newEnv(t *testing.T, pol string) *env {

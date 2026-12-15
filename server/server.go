@@ -88,12 +88,9 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 	if l, ok := cfg.Auth.(auth.Login); ok {
-		s.mux.Handle("/login/", l.LoginHandler())
+		s.mux.Handle("/login/", http.NewCrossOriginProtection().Handler(l.LoginHandler()))
 	}
-	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintf(w, "Yap %s. Assistants connect to %s/mcp.\n", Version, strings.TrimRight(s.cfg.PublicURL, "/"))
-	})
+	s.routeExplorer()
 	return s, nil
 }
 
@@ -190,7 +187,12 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 func (s *Server) identify(r *http.Request) (*caller, error) {
 	now := s.now()
 	var key [32]byte
+	// The cache key covers the cookies too, for providers that sign
+	// browsers in with a cookie of their own.
 	cred := r.Header.Get("Authorization")
+	if ck := r.Header.Get("Cookie"); ck != "" {
+		cred += "\x00" + ck
+	}
 	if cred != "" {
 		key = sha256.Sum256([]byte(cred))
 		if c, ok := s.ids.get(key, now); ok {

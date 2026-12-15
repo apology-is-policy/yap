@@ -75,6 +75,7 @@ type Policy struct {
 	Rooms       map[string]Room
 	Source      string    // the path, or "" for the built-in default
 	Digest      string    // SHA-256 of the file, hex
+	Raw         []byte    // the file as it was read
 	LoadedAt    time.Time // when this policy came into force
 	defaultFile bool
 }
@@ -202,6 +203,7 @@ func Parse(data []byte) (*Policy, error) {
 	}
 	sum := sha256.Sum256(data)
 	p.Digest = hex.EncodeToString(sum[:])
+	p.Raw = append([]byte(nil), data...)
 	return p, nil
 }
 

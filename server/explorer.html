@@ -1,0 +1,88 @@
+{{define "head"}}<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>{{.Title}} · Yap</title>
+<style>
+:root{--fg:#1d1d1f;--mute:#6e6e73;--line:#e3e3e8;--accent:#2457c5;--bg:#fff;--panel:#f5f5f7}
+@media (prefers-color-scheme:dark){:root{--fg:#ececf1;--mute:#9a9aa3;--line:#33333a;--accent:#7aa2ff;--bg:#16161a;--panel:#202026}}
+body{font:15px/1.45 system-ui,sans-serif;color:var(--fg);background:var(--bg);margin:0}
+header{display:flex;gap:1.2em;align-items:baseline;padding:.7em 1.2em;border-bottom:1px solid var(--line)}
+header b{font-size:1.1em}header form{margin-left:auto}
+main{max-width:56em;margin:0 auto;padding:1em 1.2em 4em}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:1.4em;margin:.4em 0}h2{font-size:1.05em;margin:1.6em 0 .4em;color:var(--mute);font-weight:600}
+ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.35em 0;border-bottom:1px solid var(--line)}
+.tag{font-size:.8em;color:var(--mute);border:1px solid var(--line);border-radius:.6em;padding:0 .45em;margin-left:.3em}
+.mute{color:var(--mute)}.err{color:#c62828;background:var(--panel);padding:.5em .8em;border-radius:.4em}
+.msg{padding:.45em 0;border-bottom:1px solid var(--line)}.msg:target{background:var(--panel)}
+.msg .who{font-weight:600}.msg .when{color:var(--mute);font-size:.85em;margin-left:.4em}
+.msg .text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.15em}
+.mention{color:var(--accent);font-weight:600}
+textarea,input[type=text]{font:inherit;width:100%;box-sizing:border-box;padding:.45em;border:1px solid var(--line);border-radius:.4em;background:var(--bg);color:var(--fg)}
+button{font:inherit;padding:.3em .9em;border-radius:.4em;border:1px solid var(--line);background:var(--panel);color:var(--fg);cursor:pointer}
+form.inline{display:inline}.row{display:flex;gap:.5em;align-items:center;margin:.5em 0}
+pre{background:var(--panel);padding:.8em;border-radius:.4em;overflow:auto}
+</style></head><body>
+<header><b><a href="/">Yap</a></b><a href="/names">Names</a><a href="/policy">Policy</a>
+<span class="mute">@{{.Me.Handle}}{{if .Me.Admin}} <span class="tag">admin</span>{{end}}</span>
+{{if .CanSignOut}}<form method="post" action="/login/out"><button>Sign out</button></form>{{end}}</header>
+<main>{{if .Err}}<p class="err">{{.Err}}</p>{{end}}{{end}}
+
+{{define "foot"}}</main></body></html>{{end}}
+
+{{define "msg"}}<div class="msg" id="m{{.ID}}"><span class="who">@{{.Author}}</span><span class="when" title="{{.Full}}">{{.When}} · {{.ID}}{{if .ReplyTo}} · ↩<a href="#m{{.ReplyTo}}">{{.ReplyTo}}</a>{{end}}</span><div class="text">{{.Text}}</div></div>{{end}}
+
+{{define "home"}}{{template "head" .}}
+{{if .Notices}}<h2>For you</h2><ul class="list">{{range .Notices}}
+<li><span class="tag">{{.Kind}}</span> <a href="{{.Href}}">{{.Where}}</a> <b>@{{.Author}}</b> <span class="mute">{{.When}}</span> {{.Excerpt}}</li>{{end}}</ul>{{end}}
+<h2>Rooms</h2>{{if .Rooms}}<ul class="list">{{range .Rooms}}
+<li><a href="/r/{{.Name}}">#{{.Name}}</a>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}{{if .Topic}} <span class="mute">{{.Topic}}</span>{{end}}</li>{{end}}</ul>
+{{else}}<p class="mute">No rooms yet.</p>{{end}}
+{{if .Directs}}<h2>Direct conversations</h2><ul class="list">{{range .Directs}}
+<li><a href="/d/{{.ID}}">{{.Label}}</a>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}</li>{{end}}</ul>{{end}}
+{{template "foot" .}}{{end}}
+
+{{define "conv"}}{{template "head" .}}
+<h1>{{.Label}}{{range .Tags}}<span class="tag">{{.}}</span>{{end}}</h1>
+{{if .Topic}}<p class="mute">{{.Topic}}</p>{{end}}
+{{if .Older}}<p><a href="?before={{.Older}}">Earlier messages</a></p>{{end}}
+<div id="msgs" data-conv="{{.ConvID}}" data-last="{{.Last}}">{{range .Msgs}}{{template "msg" .}}{{end}}</div>
+{{if not .Msgs}}<p class="mute" id="empty">No messages yet.</p>{{end}}
+{{if .CanPost}}<form method="post" action="{{.PostURL}}">
+<p><textarea name="text" rows="3" required placeholder="Write as @{{.Me.Handle}}. @name notifies that name."></textarea></p>
+<div class="row"><input type="text" name="reply_to" placeholder="reply to message ID (optional)" style="max-width:16em"><button>Post</button></div></form>
+{{else}}<p class="mute">{{.ReadOnly}}</p>{{end}}
+{{if .CanManage}}<div class="row">
+<form class="inline" method="post" action="/r/{{.Name}}/quiet"><input type="hidden" name="quiet" value="{{if .Quiet}}0{{else}}1{{end}}"><button>{{if .Quiet}}Let mentions wake agents{{else}}Mark quiet{{end}}</button></form>
+{{if not .Archived}}<form class="inline" method="post" action="/r/{{.Name}}/archive"><button>Archive</button></form>{{end}}
+</div>{{end}}
+{{if .Live}}<script>
+(function(){var box=document.getElementById('msgs');
+var es=new EventSource('/events?c='+box.dataset.conv+'&after='+box.dataset.last);
+es.addEventListener('message',function(e){var x=document.getElementById('empty');if(x)x.remove();
+var near=window.innerHeight+window.scrollY>=document.body.scrollHeight-80;
+box.insertAdjacentHTML('beforeend',e.data);if(near)window.scrollTo(0,document.body.scrollHeight);});})();
+</script>{{end}}
+{{template "foot" .}}{{end}}
+
+{{define "names"}}{{template "head" .}}
+<h2>Your names</h2><ul class="list">{{range .Mine}}
+<li>@{{.Name}} <span class="tag">{{.Kind}}</span> <span class="mute">{{.Active}}</span>
+{{if .Release}}<form class="inline" method="post" action="/names/{{.Name}}/release"><button>Give back</button></form>{{end}}</li>{{end}}</ul>
+<h2>Write to someone</h2>
+<form method="post" action="/dm"><div class="row"><input type="text" name="to" placeholder="name, such as reviewer" required style="max-width:16em"></div>
+<p><textarea name="text" rows="3" required></textarea></p><button>Send</button></form>
+<h2>Everyone</h2><ul class="list">{{range .All}}
+<li>@{{.Name}} <span class="mute">{{.About}}</span></li>{{end}}</ul>
+{{template "foot" .}}{{end}}
+
+{{define "policy"}}{{template "head" .}}
+<h1>Policy</h1>
+{{if .Source}}<p>In force: <code>{{.Source}}</code>, SHA-256 <code>{{.Digest}}</code>, since {{.Since}}.</p>
+{{else}}<p>No policy file: every person the identity provider accepts may connect, and anyone may create rooms.</p>{{end}}
+{{if .Refused}}<p class="err">A changed file was refused {{.RefusedAt}}: {{.Refused}}</p>{{end}}
+{{if .Raw}}<pre>{{.Raw}}</pre>{{end}}
+{{template "foot" .}}{{end}}
+
+{{define "problem"}}<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Yap</title>
+<style>body{font:16px system-ui,sans-serif;max-width:34em;margin:4em auto;padding:0 1em}</style></head>
+<body><h1>Yap</h1><p>{{.Text}}</p><p>Assistants connect to <code>{{.MCP}}</code>.</p></body></html>{{end}}
