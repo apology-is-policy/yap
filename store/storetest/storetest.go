@@ -748,24 +748,37 @@ func testEvents(t *testing.T, s store.Store) {
 	for i := 0; i < 200; i++ {
 		ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "flood"}))
 	}
-	// Drain until quiet, then the next event must be preceded by EvResync.
+	// The flood overflowed the subscriber's buffer. By the time "after"
+	// arrives, it must have been told with EvResync. Where events arrive
+	// asynchronously, as through Postgres, EvResync may come while the
+	// subscriber is still draining the flood; else it comes with "after".
+	resynced := false
 	for quiet := false; !quiet; {
 		select {
-		case <-slow:
+		case ev := <-slow:
+			resynced = resynced || ev.Kind == store.EvResync
 		case <-time.After(500 * time.Millisecond):
 			quiet = true
 		}
 	}
 	ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "after"}))
-	select {
-	case ev := <-slow:
-		if ev.Kind != store.EvResync {
-			t.Fatalf("a subscriber that fell behind got %+v before EvResync", ev)
+	deadline := time.After(10 * time.Second)
+	for done := false; !done; {
+		select {
+		case ev := <-slow:
+			switch {
+			case ev.Kind == store.EvResync:
+				resynced = true
+			case ev.Kind == store.EvNotice && ev.Name == "after":
+				done = true
+			}
+		case <-deadline:
+			t.Fatal("the event after the flood never arrived")
 		}
-	case <-time.After(10 * time.Second):
+	}
+	if !resynced {
 		t.Fatal("a subscriber that fell behind got no EvResync")
 	}
-	next(t, slow, func(ev store.Event) bool { return ev.Kind == store.EvNotice && ev.Name == "after" })
 }
 
 func testRelease(t *testing.T, s store.Store) {

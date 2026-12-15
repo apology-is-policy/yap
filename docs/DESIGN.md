@@ -545,6 +545,9 @@ reverse proxy.
   - As few as possible, pure Go (no CGO), and permissively licensed: MIT, BSD or
     Apache 2.0.
   - CI runs `govulncheck`, and every release updates the dependencies.
+  - Build with the newest patch release of a supported Go: the standard library's
+    security fixes come only that way, and `govulncheck` checks the Go that built
+    the binary.
   - Organisations commonly check each dependency version for known vulnerabilities
     before they deploy, so a stale dependency would block them.
 - **Releases** are semantic-version tags, so module proxies can serve them and no

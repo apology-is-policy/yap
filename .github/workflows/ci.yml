@@ -21,13 +21,17 @@ jobs:
         go: ["1.26.x", "1.27.x"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
-      - uses: actions/setup-node@v4
+          # The newest patch release, which carries the standard library's
+          # security fixes.
+          check-latest: true
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
+          package-manager-cache: false
       - run: go vet ./...
       - run: go test -race ./...
       - name: Custom build example
@@ -46,18 +50,20 @@ jobs:
     env:
       YAP_TEST_POSTGRES: postgres://postgres:yap@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.27.x"
+          check-latest: true
       - name: Storage conformance on Postgres, with two replicas
         run: go test -race -count=1 -run TestPostgres -v ./store/sqlstore
 
   vulnerabilities:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.27.x"
+          check-latest: true
       - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
