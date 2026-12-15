@@ -144,9 +144,11 @@ func TestWakeWithoutNotifier(t *testing.T) {
 func TestWakeSetup(t *testing.T) {
 	e := newEnv(t, basePolicy)
 	c := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "claude"})
-	has(t, c, `"YAP_ME": "bot"`, `"asyncRewake": true`, `"timeout": 14400`, "exec node ~/.yap/yap-wake.mjs claude "+e.url, "SHA-256")
+	has(t, c, `"YAP_ME": "bot"`, `"asyncRewake": true`, `"timeout": 14400`, "exec node ~/.yap/yap-wake.mjs claude "+e.url, "SHA-256",
+		`"permissions": { "allow": ["mcp__yap"] }`)
 	x := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "codex"})
-	has(t, x, "[[hooks.Stop.hooks]]", "async = true", "node ~/.yap/yap-wake.mjs codex "+e.url)
+	has(t, x, "[[hooks.Stop.hooks]]", "async = true", "node ~/.yap/yap-wake.mjs codex "+e.url,
+		"[mcp_servers.yap]", `default_tools_approval_mode = "approve"`, "/hooks")
 	has(t, e.fails("bob", "wake_setup", map[string]any{"me": "bot", "client": "vim"}), "claude or codex")
 	has(t, c, "Set YAP_TOKEN_CMD to a command")
 	res, err := http.Get(e.url + "/yap-wake.mjs")

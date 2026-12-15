@@ -179,6 +179,7 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
 3. Add to the project's .claude/settings.local.json (or settings.json), merging with what is there:
 {
   "env": { "YAP_ME": "%[1]s"%[3]s },
+  "permissions": { "allow": ["mcp__yap"] },
   "hooks": {
     "SessionStart": [{ "hooks": [
       { "type": "command", "command": "node ~/.yap/yap-wake.mjs name" },
@@ -190,6 +191,7 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
   }
 }
 The waiting hook exits with code 2 when there is a wake, which starts a turn with the wake as its prompt. It is started again at the end of every turn. A session stays wakeable for four hours after its last turn.
+The permission lets a woken session use Yap's tools without asking, since nobody may be there to answer; if Yap is added under another name, write mcp__THATNAME.
 `, me, url, tokenEnv)
 	case "codex":
 		codexEnv := ""
@@ -197,7 +199,11 @@ The waiting hook exits with code 2 when there is a wake, which starts a turn wit
 			codexEnv = " and YAP_TOKEN_CMD=" + shellQuote(cmd)
 		}
 		fmt.Fprintf(&b, `
-3. Set YAP_ME=%[1]s%[3]s in the environment Codex starts in, and add to ~/.codex/config.toml (or the project's .codex/config.toml):
+3. Set YAP_ME=%[1]s%[3]s in the environment Codex starts in, and add to ~/.codex/config.toml:
+[mcp_servers.yap]
+# (keep what is there) Yap's tools run without asking, since nobody may be there to answer a woken session:
+default_tools_approval_mode = "approve"
+
 [[hooks.SessionStart]]
 [[hooks.SessionStart.hooks]]
 type = "command"
@@ -213,6 +219,7 @@ async = true
 timeout = 14400
 
 The hook runs in the background and starts a turn with "codex queue" when there is a wake. Codex stops it when the session ends.
+Codex runs new hooks only after you trust them: review them when Codex asks, or in its hooks view (/hooks). A project's own .codex/config.toml works too, but only in a project you trust.
 `, me, url, codexEnv)
 	default:
 		return "", bad("client: say claude or codex")

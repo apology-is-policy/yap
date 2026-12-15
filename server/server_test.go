@@ -602,3 +602,92 @@ rooms:
 		t.Fatalf("stored %d groups, first %q", len(p.Groups), p.Groups[0])
 	}
 }
+
+// syncBuffer is a log destination safe for concurrent writes.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+// The request log names the tool of an MCP request, and tells a client that
+// went away from an answer.
+func TestRequestLog(t *testing.T) {
+	dir := t.TempDir()
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(dir, "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tf := filepath.Join(dir, "tokens")
+	os.WriteFile(tf, []byte(tokens), 0o600)
+	prov, err := token.Load(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs syncBuffer
+	e := newEnvWith(t, st, prov, basePolicy, func(c *server.Config) {
+		c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+		c.WakeHold = 20 * time.Second
+	})
+	e.ok("alice", "post", map[string]any{"me": "rev", "room": "general", "text": "hi"})
+	has(t, logs.String(), "tool=post", "person=token:alice")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "GET", e.url+"/wake?me=bot&session=s&waiter=1-aa", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenOf("bob"))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	time.Sleep(500 * time.Millisecond)
+	cancel()
+	<-done
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "path=/wake status=499") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no 499 for the client that left:\n%s", logs.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Clients see that Yap's tools stay in Yap and delete nothing.
+func TestToolAnnotations(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	res, err := e.session("alice").ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnly := map[string]bool{"history": true, "rooms": true, "who": true, "wake_setup": true}
+	if len(res.Tools) != 8 {
+		t.Fatalf("%d tools", len(res.Tools))
+	}
+	for _, tool := range res.Tools {
+		a := tool.Annotations
+		switch {
+		case a == nil:
+			t.Fatalf("%s: no annotations", tool.Name)
+		case a.ReadOnlyHint != readOnly[tool.Name]:
+			t.Errorf("%s: readOnlyHint %v", tool.Name, a.ReadOnlyHint)
+		case a.OpenWorldHint == nil || *a.OpenWorldHint:
+			t.Errorf("%s: open world", tool.Name)
+		case !a.ReadOnlyHint && (a.DestructiveHint == nil || *a.DestructiveHint):
+			t.Errorf("%s: destructive", tool.Name)
+		}
+	}
+}

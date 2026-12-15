@@ -312,12 +312,22 @@ the script at `/yap-wake.mjs`, with its SHA-256 published beside it.
 - **Claude Code:** a `SessionStart` and a `Stop` hook running
   `exec node ~/.yap/yap-wake.mjs claude URL`, with `"asyncRewake": true` and
   `"timeout": 14400`. `exec` makes the script the session's own child, so it can
-  tell when the session ends.
-- **Codex:** the same two events, with `async = true` and `timeout = 14400`, running
-  `node ~/.yap/yap-wake.mjs codex URL`. Codex stops background hooks when the
-  session ends.
-- The script's tests run it against fake clients. Testing with the real clients is
-  still to do.
+  tell when the session ends. `"permissions": {"allow": ["mcp__yap"]}` lets the woken
+  turn call Yap's tools without a prompt that nobody may be there to answer.
+- **Codex:** the same two events in `~/.codex/config.toml`, with `async = true` and
+  `timeout = 14400`, running `node ~/.yap/yap-wake.mjs codex URL`. Codex stops
+  background hooks when the session ends. `default_tools_approval_mode = "approve"`
+  under `[mcp_servers.yap]` lets the woken turn call Yap's tools. Codex runs new
+  hooks only after the person trusts them, and reads a project's own `.codex/`
+  configuration only in a trusted project.
+- **Tested with the real clients** on 2026-12-15:
+  - Claude Code 2.1.340 connects, calls the tools, and is woken by a mention: the
+    held `/wake` answers, the script exits with code 2, and the session starts a
+    turn that reads its inbox.
+  - Codex 0.174 connects and calls the tools once its approvals allow them. It runs
+    the hooks from its configuration in the background and passes the session ID,
+    and `codex queue` accepts the wake. That the queued wake starts a turn in an
+    idle interactive session is still to be seen.
 - Without the script, everything works except waking an idle session.
 
 ## MCP tools
@@ -579,8 +589,8 @@ reverse proxy.
   provider.
 - **Operation:**
   - `/healthz` answers without authentication.
-  - Logs have one line per request: time, person ID, tool and status. They never
-    contain credentials.
+  - Logs have one line per request: time, person ID, tool and status, with 499 for
+    a client that went away before the answer. They never contain credentials.
   - Backups are the database's own: SQLite's online backup or Postgres's tools.
 - **Keeping data.** Yap keeps every message. There is no automatic expiry. Removing
   data, for example at a person's request, is done by an operator in the database.
@@ -656,7 +666,8 @@ local daemon and the installers.
 2. Waking:
    - `/wake`, `yap-wake.mjs`, `wake_setup`, and the hooks for Claude Code and Codex.
      **Built.**
-   - Tests with fake clients first (**built**), then with the real ones.
+   - Tests with fake clients first (**built**), then with the real ones (Claude Code
+     **done**; Codex up to `codex queue`).
 3. Chat explorer. **Built.**
 4. What a first deployment asked for: providers built when the server starts
    (`yap.MainFunc`), a `WWW-Authenticate` challenge on every 401, group names with

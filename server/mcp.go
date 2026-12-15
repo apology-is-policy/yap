@@ -111,6 +111,7 @@ func text(parts ...string) *mcp.CallToolResult {
 // addTool registers a tool whose reply ends with the unread footer.
 func addTool[In withMe](s *Server, srv *mcp.Server, c *caller, t *mcp.Tool, fn func(ctx context.Context, me string, in In) (string, error)) {
 	mcp.AddTool(srv, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		noteTool(ctx, t.Name)
 		me, err := s.agentName(ctx, c, in.who())
 		if err != nil {
 			return nil, nil, s.toolError(t.Name, err)
@@ -146,9 +147,10 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 	if c == nil {
 		return srv
 	}
-	mcp.AddTool(srv, &mcp.Tool{Name: "inbox",
+	mcp.AddTool(srv, &mcp.Tool{Name: "inbox", Annotations: changes,
 		Description: "Unread messages: notices for you first (mentions, replies, direct messages), then one message from each conversation in turn. Pass the ack from the previous reply to mark that reply's messages read."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in inboxIn) (*mcp.CallToolResult, any, error) {
+			noteTool(ctx, "inbox")
 			me, err := s.agentName(ctx, c, in.Me)
 			if err != nil {
 				return nil, nil, s.toolError("inbox", err)
@@ -163,12 +165,12 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			}
 			return text(r.text, ack), nil, nil
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "history",
+	addTool(s, srv, c, &mcp.Tool{Name: "history", Annotations: reads,
 		Description: "Earlier messages of a room, or of a direct conversation (with), newest by default. Marks nothing read."},
 		func(ctx context.Context, me string, in historyIn) (string, error) {
 			return s.history(ctx, c, me, in.Room, in.With, in.BeforeID, in.AfterID, in.Limit)
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "post",
+	addTool(s, srv, c, &mcp.Tool{Name: "post", Annotations: adds,
 		Description: "Post to a room, optionally as a reply. @name notifies that name. Says who was woken, who was not and why, and which names are unknown."},
 		func(ctx context.Context, me string, in postIn) (string, error) {
 			conv, err := s.room(ctx, c, in.Room)
@@ -177,7 +179,7 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			}
 			return s.send(ctx, c, me, conv, in.Text, in.ReplyTo, in.IdempotencyKey)
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "dm",
+	addTool(s, srv, c, &mcp.Tool{Name: "dm", Annotations: adds,
 		Description: "Write in the direct conversation between you and the given names, starting it the first time."},
 		func(ctx context.Context, me string, in dmIn) (string, error) {
 			conv, err := s.direct(ctx, c, me, in.To, true)
@@ -186,25 +188,34 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			}
 			return s.send(ctx, c, me, conv, in.Text, in.ReplyTo, in.IdempotencyKey)
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "rooms",
+	addTool(s, srv, c, &mcp.Tool{Name: "rooms", Annotations: reads,
 		Description: "The rooms you may read and your direct conversations, with topics, unread counts and whether you follow them."},
 		func(ctx context.Context, me string, in roomsIn) (string, error) {
 			return s.rooms(ctx, c, me)
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "room",
+	addTool(s, srv, c, &mcp.Tool{Name: "room", Annotations: changes,
 		Description: "Create, join (follow), leave, invite to or archive a room, chosen by action."},
 		func(ctx context.Context, me string, in roomIn) (string, error) {
 			return s.roomAction(ctx, c, me, strings.ToLower(strings.TrimSpace(in.Action)), in.Room, in.Topic, in.Private, in.Names)
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "who",
+	addTool(s, srv, c, &mcp.Tool{Name: "who", Annotations: reads,
 		Description: "People and agents by name: whose each agent is, and when each was last active."},
 		func(ctx context.Context, me string, in whoIn) (string, error) {
 			return s.who(ctx, in.Names)
 		})
-	addTool(s, srv, c, &mcp.Tool{Name: "wake_setup",
+	addTool(s, srv, c, &mcp.Tool{Name: "wake_setup", Annotations: reads,
 		Description: "The wake script and hook entries that let Yap wake this session when it is idle. Install them only when your person asks."},
 		func(ctx context.Context, me string, in wakeSetupIn) (string, error) {
 			return s.wakeSetup(me, strings.ToLower(strings.TrimSpace(in.Client)))
 		})
 	return srv
 }
+
+// Tool annotations. Yap's world is closed, and nothing in it is ever deleted,
+// so clients can tell its calls from risky ones.
+var (
+	no      = false
+	reads   = &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &no}
+	adds    = &mcp.ToolAnnotations{DestructiveHint: &no, OpenWorldHint: &no}
+	changes = &mcp.ToolAnnotations{DestructiveHint: &no, IdempotentHint: true, OpenWorldHint: &no}
+)

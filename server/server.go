@@ -108,9 +108,14 @@ func (s *Server) Handler() http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		rec := &statusRecorder{ResponseWriter: w, status: 200}
 		start := s.now()
-		s.mux.ServeHTTP(rec, r)
+		info := &requestInfo{}
+		s.mux.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), requestInfoKey{}, info)))
 		if r.URL.Path == "/healthz" {
 			return
+		}
+		status := rec.status
+		if !rec.wrote && r.Context().Err() != nil {
+			status = 499 // the client went away before an answer
 		}
 		who := ""
 		if c := callerFrom(r.Context()); c != nil {
@@ -119,20 +124,53 @@ func (s *Server) Handler() http.Handler {
 		if c := rec.caller; c != nil {
 			who = c.person.ID
 		}
-		s.log.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status,
-			"person", who, "ms", s.now().Sub(start).Milliseconds())
+		attrs := []any{"method", r.Method, "path", r.URL.Path, "status", status, "person", who}
+		if t := info.tool(); t != "" {
+			attrs = append(attrs, "tool", t)
+		}
+		s.log.Info("request", append(attrs, "ms", s.now().Sub(start).Milliseconds())...)
 	})
 }
 
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 	caller *caller
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
-	r.status = code
+	r.status, r.wrote = code, true
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	r.wrote = true
+	return r.ResponseWriter.Write(b)
+}
+
+// requestInfo collects what the request log names besides the request
+// itself: the tool an MCP request called.
+type requestInfo struct {
+	mu    sync.Mutex
+	tools []string
+}
+
+type requestInfoKey struct{}
+
+func (i *requestInfo) tool() string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return strings.Join(i.tools, ",")
+}
+
+// noteTool records a tool call for the request log.
+func noteTool(ctx context.Context, name string) {
+	if i, ok := ctx.Value(requestInfoKey{}).(*requestInfo); ok {
+		i.mu.Lock()
+		i.tools = append(i.tools, name)
+		i.mu.Unlock()
+	}
 }
 
 func (r *statusRecorder) Flush() {
