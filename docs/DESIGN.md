@@ -324,10 +324,14 @@ the script at `/yap-wake.mjs`, with its SHA-256 published beside it.
   - Claude Code 2.1.340 connects, calls the tools, and is woken by a mention: the
     held `/wake` answers, the script exits with code 2, and the session starts a
     turn that reads its inbox.
-  - Codex 0.174 connects and calls the tools once its approvals allow them. It runs
-    the hooks from its configuration in the background and passes the session ID,
-    and `codex queue` accepts the wake. That the queued wake starts a turn in an
-    idle interactive session is still to be seen.
+  - Codex 0.174 connects and calls the tools. Without the tool annotations below it
+    refused every call under its default approvals; with them it runs them without
+    asking. It runs the hooks from its configuration in the background and passes
+    the session ID, and `codex queue` accepts the wake. That the queued wake starts
+    a turn in an idle interactive session is still to be seen.
+- **Tool annotations.** Every tool says that its world is closed and that it deletes
+  nothing; the tools that only read say so too. Clients use this to decide what
+  needs the person's approval.
 - Without the script, everything works except waking an idle session.
 
 ## MCP tools
