@@ -187,11 +187,12 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 func (s *Server) identify(r *http.Request) (*caller, error) {
 	now := s.now()
 	var key [32]byte
-	// The cache key covers the cookies too, for providers that sign
-	// browsers in with a cookie of their own.
+	// Identities are cached under the Authorization header only. Cookies
+	// may be shared by different people, and a provider that trusts other
+	// headers asks not to be cached at all.
 	cred := r.Header.Get("Authorization")
-	if ck := r.Header.Get("Cookie"); ck != "" {
-		cred += "\x00" + ck
+	if _, no := s.cfg.Auth.(auth.Uncacheable); no {
+		cred = ""
 	}
 	if cred != "" {
 		key = sha256.Sum256([]byte(cred))

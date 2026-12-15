@@ -471,3 +471,41 @@ func TestPolicyReload(t *testing.T) {
 	}
 	has(t, e.fails("alice", "post", map[string]any{"me": "rev", "room": "general", "text": "x"}), "archived")
 }
+
+// proxied trusts a header, as a provider behind an authenticating proxy
+// does, and asks not to be cached.
+type proxied struct{}
+
+func (proxied) Authenticate(_ context.Context, r *http.Request) (auth.Identity, error) {
+	u := r.Header.Get("X-Test-User")
+	if u == "" {
+		return auth.Identity{}, auth.ErrUnauthenticated
+	}
+	return auth.Identity{ID: "p:" + u, User: u, Person: true}, nil
+}
+
+func (proxied) Uncacheable() {}
+
+func TestUncacheableProvider(t *testing.T) {
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(t.TempDir(), "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e := newEnvWith(t, st, proxied{}, "access: ['*']\n")
+	page := func(user string) string {
+		req, _ := http.NewRequest("GET", e.url+"/names", nil)
+		// The same Authorization header for everyone, as a proxy might send.
+		req.Header.Set("Authorization", "Bearer shared-by-the-proxy")
+		req.Header.Set("X-Test-User", user)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return string(b)
+	}
+	has(t, page("alice"), "<span class=\"mute\">@alice")
+	has(t, page("bob"), "<span class=\"mute\">@bob")
+}

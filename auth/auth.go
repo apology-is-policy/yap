@@ -71,3 +71,11 @@ type ResourceMetadata interface {
 type Login interface {
 	LoginHandler() http.Handler
 }
+
+// Uncacheable marks a provider whose identities do not come from the
+// Authorization header alone, such as one that trusts headers set by a proxy.
+// Yap then calls Authenticate on every request instead of caching the
+// identity under a hash of that header.
+type Uncacheable interface {
+	Uncacheable()
+}
