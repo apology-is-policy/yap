@@ -23,7 +23,7 @@ func scanMsg(sc interface{ Scan(...any) error }, extra ...any) (store.Message, e
 }
 
 func (s *Store) msgs(ctx context.Context, q querier, query string, args ...any) ([]store.Message, error) {
-	rows, err := q.QueryContext(ctx, s.q(query), args...)
+	rows, err := q.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -44,22 +44,34 @@ var errDuplicate = errors.New("duplicate")
 
 // Append implements store.Store.
 func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended, error) {
+	// One notice per name: the first target wins.
+	var targets []store.NoticeTarget
+	seen := map[string]bool{}
+	for _, nt := range m.Notices {
+		if !seen[nt.Name] {
+			seen[nt.Name] = true
+			targets = append(targets, nt)
+		}
+	}
 	var out store.Appended
 	err := s.tx(ctx, func(t *txn) error {
-		// Taking the next sequence number locks the conversation's row until
-		// commit, so appends to one conversation queue here and their
-		// sequence numbers become visible in order.
-		var seq int64
-		err := t.row(ctx, "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = ? AND archived = 0 RETURNING last_seq",
-			m.Conv).Scan(&seq)
-		if errors.Is(err, sql.ErrNoRows) {
+		out = store.Appended{}
+		// Taking the next sequence number writes the conversation's row, so
+		// appends to one conversation wait for each other, or conflict and
+		// run again, and their sequence numbers become visible in order.
+		n, err := t.changed(ctx, "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = ? AND archived = 0", m.Conv)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
 			var archived int
 			if err := t.row(ctx, "SELECT archived FROM conversations WHERE id = ?", m.Conv).Scan(&archived); err != nil {
 				return notFound(err)
 			}
 			return store.ErrArchived
 		}
-		if err != nil {
+		var seq int64
+		if err := t.row(ctx, "SELECT last_seq FROM conversations WHERE id = ?", m.Conv).Scan(&seq); err != nil {
 			return err
 		}
 		if dup, ok, err := t.duplicate(ctx, m); err != nil {
@@ -68,16 +80,19 @@ func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended,
 			out = store.Appended{Message: dup, Duplicate: true}
 			return errDuplicate
 		}
+		id, err := t.nextID(ctx, "msg")
+		if err != nil {
+			return err
+		}
 		at := ms(m.At)
-		var id int64
-		if err := t.row(ctx, `INSERT INTO messages (conv, seq, author, person, body, reply_to, idem, posted)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-			m.Conv, seq, m.Author, m.Person, m.Text, m.ReplyTo, m.IdemKey, at).Scan(&id); err != nil {
+		if _, err := t.exec(ctx, `INSERT INTO messages (id, conv, seq, author, person, body, reply_to, idem, posted)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, m.Conv, seq, m.Author, m.Person, m.Text, m.ReplyTo, m.IdemKey, at); err != nil {
 			return err
 		}
 		out.Message = store.Message{ID: id, Conv: m.Conv, Seq: seq, Author: m.Author, Person: m.Person,
 			Text: m.Text, ReplyTo: m.ReplyTo, At: fromMS(at)}
-		for _, nt := range m.Notices {
+		for _, nt := range targets {
 			res := store.NoticeResult{Name: nt.Name, Kind: nt.Kind, Wake: store.WakeNone, Why: nt.Why}
 			if nt.Wake {
 				res.Wake, res.Why = store.WakePending, ""
@@ -89,15 +104,11 @@ func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended,
 					res.Wake, res.Why = store.WakeNone, why
 				}
 			}
-			r, err := t.exec(ctx, `INSERT INTO notices
+			if _, err := t.exec(ctx, `INSERT INTO notices
 				(name, msg, conv, seq, author, kind, wake, why, acked, created, woken_at, woken_session)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, '') ON CONFLICT (name, msg) DO NOTHING`,
-				nt.Name, id, m.Conv, seq, m.Author, nt.Kind, res.Wake, res.Why, at)
-			if err != nil {
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, '')`,
+				nt.Name, id, m.Conv, seq, m.Author, nt.Kind, res.Wake, res.Why, at); err != nil {
 				return err
-			}
-			if n, _ := r.RowsAffected(); n == 0 {
-				continue // the same name twice
 			}
 			out.Notices = append(out.Notices, res)
 			t.emit(store.Event{Kind: store.EvNotice, Name: nt.Name})
@@ -117,11 +128,11 @@ func (t *txn) duplicate(ctx context.Context, m store.NewMessage) (store.Message,
 	var err error
 	switch {
 	case m.IdemKey != "":
-		rows, err = t.s.msgs(ctx, t.tx, "SELECT "+msgCols+` FROM messages m
+		rows, err = t.s.msgs(ctx, t, "SELECT "+msgCols+` FROM messages m
 			WHERE m.person = ? AND m.idem = ? AND m.posted >= ? ORDER BY m.id DESC LIMIT 1`,
 			m.Person, m.IdemKey, ms(m.At.Add(-m.IdemWindow)))
 	case m.DupWindow > 0:
-		rows, err = t.s.msgs(ctx, t.tx, "SELECT "+msgCols+` FROM messages m
+		rows, err = t.s.msgs(ctx, t, "SELECT "+msgCols+` FROM messages m
 			WHERE m.author = ? AND m.posted >= ? AND m.conv = ? AND m.reply_to = ? AND m.body = ?
 			ORDER BY m.id DESC LIMIT 1`,
 			m.Author, ms(m.At.Add(-m.DupWindow)), m.Conv, m.ReplyTo, m.Text)
@@ -191,7 +202,7 @@ func (s *Store) Messages(ctx context.Context, conv, afterID, beforeID int64, lim
 	} else {
 		q += " ORDER BY m.id LIMIT ?"
 	}
-	out, err := s.msgs(ctx, s.db, q, append(args, limit)...)
+	out, err := s.msgs(ctx, s, q, append(args, limit)...)
 	if newest {
 		slices.Reverse(out)
 	}
@@ -219,7 +230,7 @@ func (s *Store) PendingNotices(ctx context.Context, name string, limit int) ([]s
 
 // Unread implements store.Store.
 func (s *Store) Unread(ctx context.Context, name string, conv, afterSeq int64, limit int) ([]store.Message, error) {
-	return s.msgs(ctx, s.db, "SELECT "+msgCols+` FROM messages m
+	return s.msgs(ctx, s, "SELECT "+msgCols+` FROM messages m
 		WHERE m.conv = ? AND m.seq > ?
 		AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.name = ? AND n.msg = m.id AND n.acked = 1)
 		ORDER BY m.seq LIMIT ?`, conv, afterSeq, name, limit)
@@ -233,9 +244,9 @@ func (s *Store) Ack(ctx context.Context, name string, notices []int64, positions
 	}
 	slices.Sort(convs) // a fixed lock order
 	return s.tx(ctx, func(t *txn) error {
-		for len(notices) > 0 {
-			chunk := notices[:min(len(notices), 200)]
-			notices = notices[len(chunk):]
+		for rest := notices; len(rest) > 0; {
+			chunk := rest[:min(len(rest), 200)]
+			rest = rest[len(chunk):]
 			args := []any{name}
 			for _, id := range chunk {
 				args = append(args, id)

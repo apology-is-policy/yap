@@ -100,7 +100,9 @@ func main() { yap.MainFunc(myauth.New) } // New() (auth.Provider, error)
 
 [examples/custom-provider](examples/custom-provider) is a complete example. A
 storage of your own is added the same way, with `yap.WithStorage`, and must pass the
-conformance suite in `store/storetest`.
+conformance suite in `store/storetest`. For another SQL database, a
+`sqlstore.Dialect` is usually enough: `sqlstore.New(ctx, db, dialect, log)` runs
+Yap's own statements on it.
 
 ## Development
 

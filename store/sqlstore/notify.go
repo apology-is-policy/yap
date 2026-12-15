@@ -2,26 +2,22 @@ package sqlstore
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/apology-is-policy/yap/store"
 )
 
-// notifier fans events out to the subscribers of this process. With
-// Postgres, events travel through NOTIFY, and a listener connection brings
-// them back, from this process and every other replica.
+// notifier fans events out to the subscribers of this process, and carries
+// them to the other processes the way the dialect says: not at all, through
+// the database's own notifications, or through the events table.
 type notifier struct {
+	s      *Store
 	mu     sync.Mutex
 	subs   map[*subscriber]struct{}
-	pg     *pgListener
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -31,33 +27,87 @@ type subscriber struct {
 	lost bool
 }
 
-func newNotifier(pg *pgListener) *notifier {
-	return &notifier{subs: map[*subscriber]struct{}{}, pg: pg}
+func newNotifier(s *Store) *notifier {
+	return &notifier{s: s, subs: map[*subscriber]struct{}{}}
 }
 
-func (n *notifier) start() {
-	if n.pg == nil {
-		return
+func (n *notifier) polling() bool { return !n.s.d.SingleProcess && n.s.d.Notify == "" }
+
+// start begins receiving events from other processes.
+func (n *notifier) start(ctx context.Context) error {
+	d := n.s.d
+	if d.SingleProcess {
+		return nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	var last int64
+	if n.polling() {
+		// Start after the newest event; what came before is history.
+		if err := n.s.row(ctx, "SELECT n FROM counters WHERE k = 'event'").Scan(&last); err != nil {
+			return fmt.Errorf("events: %w", err)
+		}
+	}
+	bg, cancel := context.WithCancel(context.Background())
 	n.cancel, n.done = cancel, make(chan struct{})
 	ready := make(chan struct{})
 	go func() {
 		defer close(n.done)
-		n.pg.run(ctx, n.local, ready)
+		if n.polling() {
+			close(ready)
+			n.poll(bg, last)
+		} else {
+			n.listen(bg, ready)
+		}
 	}()
-	// Wait briefly for LISTEN, so that events published right after Open
-	// are not missed.
+	// Wait briefly until it receives, so that events published right after
+	// New are not missed.
 	select {
 	case <-ready:
 	case <-time.After(5 * time.Second):
 	}
+	return nil
 }
 
 func (n *notifier) stop() {
 	if n.cancel != nil {
 		n.cancel()
 		<-n.done
+	}
+}
+
+// write sends a transaction's events through the database, inside the
+// transaction, so that they go out if and when it commits.
+func (n *notifier) write(ctx context.Context, t *txn) error {
+	switch {
+	case n.s.d.SingleProcess || len(t.events) == 0:
+		return nil
+	case n.s.d.Notify != "":
+		for _, ev := range t.events {
+			if _, err := t.exec(ctx, n.s.d.Notify, encodeEvent(ev)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, ev := range t.events {
+		id, err := t.nextID(ctx, "event")
+		if err != nil {
+			return err
+		}
+		if _, err := t.exec(ctx, "INSERT INTO events (id, payload, at) VALUES (?, ?, ?)",
+			id, encodeEvent(ev), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// committed delivers a committed transaction's events in this process, when
+// they travel no other way.
+func (n *notifier) committed(evs []store.Event) {
+	if n.s.d.SingleProcess {
+		for _, ev := range evs {
+			n.local(ev)
+		}
 	}
 }
 
@@ -76,12 +126,18 @@ func (n *notifier) Subscribe() (<-chan store.Event, func()) {
 
 // Publish implements store.Notifier.
 func (n *notifier) Publish(ctx context.Context, ev store.Event) error {
-	if n.pg != nil {
-		_, err := n.pg.db.ExecContext(ctx, "SELECT pg_notify('yap', $1)", encodeEvent(ev))
+	switch {
+	case n.s.d.SingleProcess:
+		n.local(ev)
+		return nil
+	case n.s.d.Notify != "":
+		_, err := n.s.db.ExecContext(ctx, n.s.q(n.s.d.Notify), encodeEvent(ev))
 		return err
 	}
-	n.local(ev)
-	return nil
+	return n.s.tx(ctx, func(t *txn) error {
+		t.events = []store.Event{ev}
+		return nil
+	})
 }
 
 // local delivers an event to this process's subscribers without blocking.
@@ -105,6 +161,102 @@ func (n *notifier) local(ev store.Event) {
 			s.lost = true
 		}
 	}
+}
+
+// listen receives through the dialect's Listen, and connects again when the
+// connection ends. After every connection it delivers EvResync, because
+// events may have been sent while it was away.
+func (n *notifier) listen(ctx context.Context, ready chan struct{}) {
+	backoff := time.Second
+	first := true
+	for ctx.Err() == nil {
+		err := n.s.d.Listen(ctx, func() {
+			backoff = time.Second
+			if first {
+				close(ready)
+				first = false
+			}
+			n.local(store.Event{Kind: store.EvResync})
+		}, func(payload string) {
+			if ev, ok := decodeEvent(payload); ok {
+				n.local(ev)
+			}
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		n.s.log.Warn("event listener", "err", err, "retry_in", backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+// keepEvents is how long the events table keeps an event.
+const keepEvents = 10 * time.Minute
+
+// poll reads the events table. Event IDs are taken in commit order, so every
+// event that a later poll can see has a higher ID than the ones before.
+func (n *notifier) poll(ctx context.Context, last int64) {
+	failing := false
+	pruned := time.Now()
+	for {
+		more, err := n.pollOnce(ctx, &last)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			if !failing {
+				n.s.log.Warn("reading events", "err", err)
+			}
+			failing = true
+		case failing:
+			// Events may have been missed while reading failed.
+			failing = false
+			n.local(store.Event{Kind: store.EvResync})
+		}
+		if time.Since(pruned) > time.Minute {
+			pruned = time.Now()
+			n.s.tx(ctx, func(t *txn) error {
+				_, err := t.exec(ctx, "DELETE FROM events WHERE at < ?", time.Now().Add(-keepEvents).UnixMilli())
+				return err
+			})
+		}
+		if more {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(n.s.d.PollInterval):
+		}
+	}
+}
+
+func (n *notifier) pollOnce(ctx context.Context, last *int64) (more bool, err error) {
+	const batch = 500
+	rows, err := n.s.query(ctx, "SELECT id, payload FROM events WHERE id > ? ORDER BY id LIMIT ?", *last, batch)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	got := 0
+	for rows.Next() {
+		var id int64
+		var payload string
+		if err := rows.Scan(&id, &payload); err != nil {
+			return false, err
+		}
+		got++
+		*last = id
+		if ev, ok := decodeEvent(payload); ok {
+			n.local(ev)
+		}
+	}
+	return got == batch, rows.Err()
 }
 
 func encodeEvent(ev store.Event) string {
@@ -137,59 +289,4 @@ func decodeEvent(s string) (store.Event, bool) {
 		return store.Event{Kind: store.EvResync}, true
 	}
 	return store.Event{}, false
-}
-
-// pgListener holds one connection that LISTENs, and reconnects when it
-// drops. After every (re)connection it delivers EvResync, because events may
-// have been sent while it was away.
-type pgListener struct {
-	dsn string
-	db  *sql.DB
-	log *slog.Logger
-}
-
-func (l *pgListener) run(ctx context.Context, deliver func(store.Event), ready chan struct{}) {
-	backoff := time.Second
-	first := true
-	for ctx.Err() == nil {
-		err := l.listen(ctx, deliver, func() {
-			backoff = time.Second
-			if first {
-				close(ready)
-				first = false
-			}
-		})
-		if ctx.Err() != nil {
-			return
-		}
-		l.log.Warn("postgres listener", "err", err, "retry_in", backoff)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
-		backoff = min(backoff*2, 30*time.Second)
-	}
-}
-
-func (l *pgListener) listen(ctx context.Context, deliver func(store.Event), connected func()) error {
-	conn, err := pgx.Connect(ctx, l.dsn)
-	if err != nil {
-		return err
-	}
-	defer conn.Close(context.Background())
-	if _, err := conn.Exec(ctx, "LISTEN yap"); err != nil {
-		return err
-	}
-	connected()
-	deliver(store.Event{Kind: store.EvResync})
-	for {
-		nf, err := conn.WaitForNotification(ctx)
-		if err != nil {
-			return err
-		}
-		if ev, ok := decodeEvent(nf.Payload); ok {
-			deliver(ev)
-		}
-	}
 }

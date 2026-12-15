@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -12,17 +13,29 @@ import (
 	"github.com/apology-is-policy/yap/store"
 )
 
-const convCols = "id, kind, name, dkey, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq"
+const convCols = "id, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq"
+
+// roomKey and directKey give the unique key of a conversation.
+func roomKey(name string) string { return "r:" + name }
+
+func directKey(ps []store.Participant) string {
+	h := sha256.New()
+	for _, p := range ps {
+		h.Write([]byte(p.Name))
+		h.Write([]byte{0})
+		h.Write([]byte(p.Person))
+		h.Write([]byte{'\n'})
+	}
+	return "d:" + hex.EncodeToString(h.Sum(nil))
+}
 
 func scanConv(sc interface{ Scan(...any) error }) (store.Conversation, error) {
 	var c store.Conversation
-	var name, dkey sql.NullString
 	var private, standing, quiet, archived int
 	var members string
 	var created int64
-	err := sc.Scan(&c.ID, &c.Kind, &name, &dkey, &c.Topic, &private, &standing, &members, &quiet, &archived,
+	err := sc.Scan(&c.ID, &c.Kind, &c.Name, &c.Topic, &private, &standing, &members, &quiet, &archived,
 		&c.CreatedBy, &created, &c.LastSeq)
-	c.Name = name.String
 	c.Private, c.Standing, c.Quiet, c.Archived = private != 0, standing != 0, quiet != 0, archived != 0
 	c.Members = strings.Fields(members)
 	c.CreatedAt = fromMS(created)
@@ -30,7 +43,7 @@ func scanConv(sc interface{ Scan(...any) error }) (store.Conversation, error) {
 }
 
 func (s *Store) convs(ctx context.Context, q querier, query string, args ...any) ([]store.Conversation, error) {
-	rows, err := q.QueryContext(ctx, s.q(query), args...)
+	rows, err := q.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +71,7 @@ func (s *Store) convs(ctx context.Context, q querier, query string, args ...any)
 }
 
 func (s *Store) participants(ctx context.Context, q querier, conv int64) ([]store.Participant, error) {
-	rows, err := q.QueryContext(ctx, s.q("SELECT name, person FROM participants WHERE conv = ? ORDER BY name"), conv)
+	rows, err := q.query(ctx, "SELECT name, person FROM participants WHERE conv = ? ORDER BY name", conv)
 	if err != nil {
 		return nil, err
 	}
@@ -91,12 +104,30 @@ func (s *Store) SyncStandingRooms(ctx context.Context, rooms []store.Conversatio
 		names := make([]any, 0, len(rooms))
 		for _, r := range rooms {
 			names = append(names, r.Name)
-			if _, err := t.exec(ctx, `INSERT INTO conversations
-				(kind, name, dkey, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
-				VALUES (?, ?, NULL, ?, ?, 1, ?, ?, 0, '', ?, 0)
-				ON CONFLICT (name) DO UPDATE SET topic = excluded.topic, private = excluded.private, standing = 1,
-					members = excluded.members, quiet = excluded.quiet, archived = 0`,
-				store.Room, r.Name, r.Topic, b2i(r.Private), strings.Join(r.Members, " "), b2i(r.Quiet), ms(at)); err != nil {
+			members := strings.Join(r.Members, " ")
+			var id int64
+			err := t.row(ctx, "SELECT id FROM conversations WHERE ukey = ?", roomKey(r.Name)).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				if id, err = t.nextID(ctx, "conv"); err != nil {
+					return err
+				}
+				n, err := t.changed(ctx, `INSERT INTO conversations
+					(id, ukey, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
+					VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '', ?, 0) ON CONFLICT (ukey) DO NOTHING`,
+					id, roomKey(r.Name), store.Room, r.Name, r.Topic, b2i(r.Private), members, b2i(r.Quiet), ms(at))
+				if err != nil {
+					return err
+				}
+				if n == 0 {
+					return errConflict // created meanwhile; look again
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := t.exec(ctx, `UPDATE conversations SET topic = ?, private = ?, standing = 1, members = ?, quiet = ?,
+				archived = 0 WHERE id = ?`, r.Topic, b2i(r.Private), members, b2i(r.Quiet), id); err != nil {
 				return err
 			}
 		}
@@ -115,17 +146,21 @@ func (s *Store) SyncStandingRooms(ctx context.Context, rooms []store.Conversatio
 func (s *Store) CreateRoom(ctx context.Context, c store.Conversation) (store.Conversation, error) {
 	var out store.Conversation
 	err := s.tx(ctx, func(t *txn) error {
-		res, err := t.exec(ctx, `INSERT INTO conversations
-			(kind, name, dkey, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
-			VALUES (?, ?, NULL, ?, ?, 0, '', ?, 0, ?, ?, 0) ON CONFLICT (name) DO NOTHING`,
-			store.Room, c.Name, c.Topic, b2i(c.Private), b2i(c.Quiet), c.CreatedBy, ms(c.CreatedAt))
+		id, err := t.nextID(ctx, "conv")
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := t.changed(ctx, `INSERT INTO conversations
+			(id, ukey, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
+			VALUES (?, ?, ?, ?, ?, ?, 0, '', ?, 0, ?, ?, 0) ON CONFLICT (ukey) DO NOTHING`,
+			id, roomKey(c.Name), store.Room, c.Name, c.Topic, b2i(c.Private), b2i(c.Quiet), c.CreatedBy, ms(c.CreatedAt))
+		if err != nil {
+			return err
+		}
+		if n == 0 {
 			return store.ErrExists
 		}
-		out, err = s.conv(ctx, t.tx, "SELECT "+convCols+" FROM conversations WHERE name = ?", c.Name)
+		out, err = s.conv(ctx, t, "SELECT "+convCols+" FROM conversations WHERE id = ?", id)
 		return err
 	})
 	return out, err
@@ -133,28 +168,17 @@ func (s *Store) CreateRoom(ctx context.Context, c store.Conversation) (store.Con
 
 // RoomByName implements store.Store.
 func (s *Store) RoomByName(ctx context.Context, name string) (store.Conversation, error) {
-	return s.conv(ctx, s.db, "SELECT "+convCols+" FROM conversations WHERE kind = ? AND name = ?", store.Room, name)
+	return s.conv(ctx, s, "SELECT "+convCols+" FROM conversations WHERE ukey = ?", roomKey(name))
 }
 
 // Conversation implements store.Store.
 func (s *Store) Conversation(ctx context.Context, id int64) (store.Conversation, error) {
-	return s.conv(ctx, s.db, "SELECT "+convCols+" FROM conversations WHERE id = ?", id)
+	return s.conv(ctx, s, "SELECT "+convCols+" FROM conversations WHERE id = ?", id)
 }
 
 // Rooms implements store.Store.
 func (s *Store) Rooms(ctx context.Context) ([]store.Conversation, error) {
-	return s.convs(ctx, s.db, "SELECT "+convCols+" FROM conversations WHERE kind = ? ORDER BY name", store.Room)
-}
-
-func directKey(ps []store.Participant) string {
-	h := sha256.New()
-	for _, p := range ps {
-		h.Write([]byte(p.Name))
-		h.Write([]byte{0})
-		h.Write([]byte(p.Person))
-		h.Write([]byte{'\n'})
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return s.convs(ctx, s, "SELECT "+convCols+" FROM conversations WHERE kind = ? ORDER BY name", store.Room)
 }
 
 // DirectConversation implements store.Store.
@@ -162,19 +186,22 @@ func (s *Store) DirectConversation(ctx context.Context, parts []store.Participan
 	ps := append([]store.Participant(nil), parts...)
 	sort.Slice(ps, func(i, j int) bool { return ps[i].Name < ps[j].Name })
 	key := directKey(ps)
-	c, err := s.conv(ctx, s.db, "SELECT "+convCols+" FROM conversations WHERE dkey = ?", key)
+	c, err := s.conv(ctx, s, "SELECT "+convCols+" FROM conversations WHERE ukey = ?", key)
 	if err == nil || err != store.ErrNotFound || !create {
 		return c, err
 	}
 	err = s.tx(ctx, func(t *txn) error {
-		if _, err := t.exec(ctx, `INSERT INTO conversations
-			(kind, name, dkey, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
-			VALUES (?, NULL, ?, '', 1, 0, '', 0, 0, '', ?, 0) ON CONFLICT (dkey) DO NOTHING`,
-			store.Direct, key, ms(at)); err != nil {
+		id, err := t.nextID(ctx, "conv")
+		if err != nil {
 			return err
 		}
-		var id int64
-		if err := t.row(ctx, "SELECT id FROM conversations WHERE dkey = ?", key).Scan(&id); err != nil {
+		if _, err := t.exec(ctx, `INSERT INTO conversations
+			(id, ukey, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
+			VALUES (?, ?, ?, '', '', 1, 0, '', 0, 0, '', ?, 0) ON CONFLICT (ukey) DO NOTHING`,
+			id, key, store.Direct, ms(at)); err != nil {
+			return err
+		}
+		if err := t.row(ctx, "SELECT id FROM conversations WHERE ukey = ?", key).Scan(&id); err != nil {
 			return err
 		}
 		for _, p := range ps {
@@ -187,7 +214,7 @@ func (s *Store) DirectConversation(ctx context.Context, parts []store.Participan
 				return err
 			}
 		}
-		c, err = s.conv(ctx, t.tx, "SELECT "+convCols+" FROM conversations WHERE id = ?", id)
+		c, err = s.conv(ctx, t, "SELECT "+convCols+" FROM conversations WHERE id = ?", id)
 		return err
 	})
 	return c, err
@@ -195,19 +222,20 @@ func (s *Store) DirectConversation(ctx context.Context, parts []store.Participan
 
 // DirectConversationsOf implements store.Store.
 func (s *Store) DirectConversationsOf(ctx context.Context, person string) ([]store.Conversation, error) {
-	return s.convs(ctx, s.db, "SELECT "+convCols+
+	return s.convs(ctx, s, "SELECT "+convCols+
 		" FROM conversations WHERE id IN (SELECT conv FROM participants WHERE person = ?) ORDER BY id", person)
 }
 
 func (s *Store) setFlag(ctx context.Context, col string, conv int64, v bool) error {
-	res, err := s.exec(ctx, "UPDATE conversations SET "+col+" = ? WHERE id = ?", b2i(v), conv)
-	if err != nil {
+	return s.tx(ctx, func(t *txn) error {
+		n, err := t.changed(ctx, "UPDATE conversations SET "+col+" = ? WHERE id = ?", b2i(v), conv)
+		if err == nil && n == 0 {
+			// Unchanged rows may not count: does it exist?
+			var one int
+			err = notFound(t.row(ctx, "SELECT 1 FROM conversations WHERE id = ?", conv).Scan(&one))
+		}
 		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return store.ErrNotFound
-	}
-	return nil
+	})
 }
 
 // SetArchived implements store.Store.
@@ -222,9 +250,11 @@ func (s *Store) SetQuiet(ctx context.Context, conv int64, quiet bool) error {
 
 // AddMember implements store.Store.
 func (s *Store) AddMember(ctx context.Context, conv int64, person, by string, at time.Time) error {
-	_, err := s.exec(ctx, `INSERT INTO members (conv, person, added_by, added_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (conv, person) DO NOTHING`, conv, person, by, ms(at))
-	return err
+	return s.tx(ctx, func(t *txn) error {
+		_, err := t.exec(ctx, `INSERT INTO members (conv, person, added_by, added_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (conv, person) DO NOTHING`, conv, person, by, ms(at))
+		return err
+	})
 }
 
 // IsMember implements store.Store.
@@ -257,16 +287,27 @@ func (s *Store) Members(ctx context.Context, conv int64) ([]string, error) {
 
 // Follow implements store.Store.
 func (s *Store) Follow(ctx context.Context, name string, conv int64) error {
-	_, err := s.exec(ctx, `INSERT INTO follows (name, conv, read_seq)
-		SELECT ?, id, last_seq FROM conversations WHERE id = ?
-		ON CONFLICT (name, conv) DO NOTHING`, name, conv)
-	return err
+	return s.tx(ctx, func(t *txn) error {
+		var last int64
+		err := t.row(ctx, "SELECT last_seq FROM conversations WHERE id = ?", conv).Scan(&last)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, err = t.exec(ctx, "INSERT INTO follows (name, conv, read_seq) VALUES (?, ?, ?) ON CONFLICT (name, conv) DO NOTHING",
+			name, conv, last)
+		return err
+	})
 }
 
 // Unfollow implements store.Store.
 func (s *Store) Unfollow(ctx context.Context, name string, conv int64) error {
-	_, err := s.exec(ctx, "DELETE FROM follows WHERE name = ? AND conv = ?", name, conv)
-	return err
+	return s.tx(ctx, func(t *txn) error {
+		_, err := t.exec(ctx, "DELETE FROM follows WHERE name = ? AND conv = ?", name, conv)
+		return err
+	})
 }
 
 // Follows implements store.Store.

@@ -599,7 +599,7 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	if last, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64); err == nil {
 		after = last
 	}
-	events, cancel := s.cfg.Store.Events().Subscribe()
+	events, cancel := s.events.Subscribe()
 	defer cancel()
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")

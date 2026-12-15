@@ -75,7 +75,7 @@ func (s *Server) serveWake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events, cancel := s.cfg.Store.Events().Subscribe()
+	events, cancel := s.events.Subscribe()
 	defer cancel()
 	hold := s.wakeHold()
 	deadline := s.now().Add(hold)

@@ -30,6 +30,13 @@ type Factory struct {
 	Replica func(t *testing.T, s store.Store) store.Store
 }
 
+// SelfChecker is a store that can check what the suite cannot see through
+// store.Store, such as that a statement that fails inside a transaction aborts
+// the transaction even if the code goes on and commits. Run calls it.
+type SelfChecker interface {
+	SelfCheck(ctx context.Context) error
+}
+
 // Run runs the suite.
 func Run(t *testing.T, f Factory) {
 	tests := []struct {
@@ -52,6 +59,7 @@ func Run(t *testing.T, f Factory) {
 		{"Waiters", testWaiters},
 		{"ClaimWakes", testClaimWakes},
 		{"ConcurrentAppend", testConcurrentAppend},
+		{"ConcurrentReader", testConcurrentReader},
 		{"ConcurrentClaim", testConcurrentClaim},
 		{"Events", testEvents},
 		{"Release", testRelease},
@@ -64,6 +72,17 @@ func Run(t *testing.T, f Factory) {
 			tc.fn(t, s)
 		})
 	}
+	t.Run("SelfCheck", func(t *testing.T) {
+		s := f.New(t)
+		t.Cleanup(func() { s.Close() })
+		c, ok := s.(SelfChecker)
+		if !ok {
+			t.Skip("the store has no SelfCheck")
+		}
+		if err := c.SelfCheck(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if f.Replica != nil {
 		t.Run("Replicas", func(t *testing.T) {
 			defer catch(t)
@@ -341,11 +360,20 @@ func testAppend(t *testing.T, s store.Store) {
 	if len(a.Notices) != 2 || a.Notices[0].Wake != store.WakePending || a.Notices[1].Wake != store.WakeNone || a.Notices[1].Why != "quiet room" {
 		t.Fatalf("notices: %+v", a.Notices)
 	}
+	// A name targeted twice gets one notice, of the first target's kind.
+	twice := post(t, s, r.ID, "carol", "@dave look", t0, store.NoticeTarget{Name: "dave", Kind: store.NoticeReply, Wake: true},
+		store.NoticeTarget{Name: "dave", Kind: store.NoticeMention, Wake: true})
+	if len(twice.Notices) != 1 || twice.Notices[0].Kind != store.NoticeReply {
+		t.Fatalf("a name targeted twice: %+v", twice.Notices)
+	}
+	if pn := must(s.PendingNotices(ctx(t), "dave", 10)); len(pn) != 1 || pn[0].Kind != store.NoticeReply {
+		t.Fatalf("dave's notices: %+v", pn)
+	}
 	b := post(t, s, r.ID, "bob", "second", t0.Add(time.Second))
-	if b.Message.Seq != 2 || b.Message.ID <= a.Message.ID {
+	if b.Message.Seq != 3 || b.Message.ID <= twice.Message.ID {
 		t.Fatalf("second append: %+v", b.Message)
 	}
-	if got := must(s.Conversation(ctx(t), r.ID)); got.LastSeq != 2 {
+	if got := must(s.Conversation(ctx(t), r.ID)); got.LastSeq != 3 {
 		t.Fatalf("last seq: %d", got.LastSeq)
 	}
 	reply := must(s.Append(ctx(t), store.NewMessage{Conv: r.ID, Author: "bob", Person: "p-bob", Text: "re", ReplyTo: a.Message.ID, At: t0}))
@@ -356,7 +384,7 @@ func testAppend(t *testing.T, s store.Store) {
 	if _, err := s.Append(ctx(t), store.NewMessage{Conv: r.ID, Author: "a", Person: "p", Text: "x", At: t0}); !errors.Is(err, store.ErrArchived) {
 		t.Fatalf("append to archived room: %v", err)
 	}
-	if got := must(s.Conversation(ctx(t), r.ID)); got.LastSeq != 3 {
+	if got := must(s.Conversation(ctx(t), r.ID)); got.LastSeq != 4 {
 		t.Fatalf("a refused append moved last seq to %d", got.LastSeq)
 	}
 	if _, err := s.Append(ctx(t), store.NewMessage{Conv: 99999, Author: "a", Person: "p", Text: "x", At: t0}); !errors.Is(err, store.ErrNotFound) {
@@ -577,6 +605,14 @@ func testWaiters(t *testing.T, s store.Store) {
 	if st := must(s.WaiterState(ctx(t), "bob", "s1", "w-new")); st != store.WaiterCurrent {
 		t.Fatal("newer waiter lost its place")
 	}
+	// Of two that started in the same millisecond, the larger ID wins.
+	must(s.RegisterWaiter(ctx(t), "bob", "s3", "200-b", 200, t0))
+	if st := must(s.RegisterWaiter(ctx(t), "bob", "s3", "200-a", 200, t0)); st != store.WaiterSuperseded {
+		t.Fatal("the smaller ID took over")
+	}
+	if st := must(s.RegisterWaiter(ctx(t), "bob", "s3", "200-c", 200, t0)); st != store.WaiterCurrent {
+		t.Fatal("the larger ID did not take over")
+	}
 	// Another session is separate.
 	if st := must(s.RegisterWaiter(ctx(t), "bob", "s2", "w-x", 1, t0)); st != store.WaiterCurrent {
 		t.Fatal("second session")
@@ -654,6 +690,94 @@ func testConcurrentAppend(t *testing.T, s store.Store) {
 	}
 }
 
+// readInOrder reads conv while others append to it, the way the explorer
+// follows a conversation: by message ID, and by sequence number. It reports
+// an error if it ever sees a message before one with a lower sequence number:
+// a gap that a reader could skip for good. It ends when it has seen total
+// messages or stop is closed.
+func readInOrder(r store.Store, conv int64, total int64, stop <-chan struct{}) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		var byID, bySeq, lastID int64
+		for {
+			msgs, err := r.Messages(context.Background(), conv, lastID, 0, 50, false)
+			if err != nil {
+				done <- err
+				return
+			}
+			for _, m := range msgs {
+				if m.Seq != byID+1 {
+					done <- fmt.Errorf("reading by ID, seq %d came after seq %d", m.Seq, byID)
+					return
+				}
+				byID, lastID = m.Seq, m.ID
+			}
+			un, err := r.Unread(context.Background(), "reader", conv, bySeq, 50)
+			if err != nil {
+				done <- err
+				return
+			}
+			for _, m := range un {
+				if m.Seq != bySeq+1 {
+					done <- fmt.Errorf("reading by seq, seq %d came after seq %d", m.Seq, bySeq)
+					return
+				}
+				bySeq = m.Seq
+			}
+			if byID == total && bySeq == total {
+				done <- nil
+				return
+			}
+			select {
+			case <-stop:
+				done <- fmt.Errorf("the reader saw %d and %d of %d messages", byID, bySeq, total)
+				return
+			default:
+			}
+		}
+	}()
+	return done
+}
+
+// appendMany appends each messages from each of the stores, in parallel.
+func appendMany(t *testing.T, conv int64, each int, writers ...store.Store) {
+	var wg sync.WaitGroup
+	for w, s := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range each {
+				if _, err := s.Append(context.Background(), store.NewMessage{Conv: conv, Author: fmt.Sprint("w", w),
+					Person: "p", Text: fmt.Sprint(w, "/", i), At: t0}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func awaitReader(t *testing.T, done <-chan error, stop chan struct{}) {
+	t.Helper()
+	select {
+	case err := <-done:
+		ok(t, err)
+	case <-time.After(10 * time.Second):
+		close(stop)
+		ok(t, <-done)
+	}
+}
+
+func testConcurrentReader(t *testing.T, s store.Store) {
+	r := room(t, s, "busy", false)
+	const writers, each = 6, 20
+	stop := make(chan struct{})
+	done := readInOrder(s, r.ID, writers*each, stop)
+	appendMany(t, r.ID, each, slices.Repeat([]store.Store{s}, writers)...)
+	awaitReader(t, done, stop)
+}
+
 func testConcurrentClaim(t *testing.T, s store.Store) {
 	r := room(t, s, "build", false)
 	const notices = 40
@@ -663,10 +787,12 @@ func testConcurrentClaim(t *testing.T, s store.Store) {
 	var mu sync.Mutex
 	seen := map[int64]int{}
 	var wg sync.WaitGroup
+	start := make(chan struct{})
 	for w := 0; w < 8; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
+			<-start
 			for i := 0; i < 5; i++ {
 				got, err := s.ClaimWakes(context.Background(), "bob", fmt.Sprint("s", w), time.Time{}, t0)
 				if err != nil {
@@ -681,6 +807,7 @@ func testConcurrentClaim(t *testing.T, s store.Store) {
 			}
 		}(w)
 	}
+	close(start)
 	wg.Wait()
 	if len(seen) != notices {
 		t.Fatalf("claimed %d of %d notices", len(seen), notices)
@@ -827,21 +954,12 @@ func testReplicas(t *testing.T, a, b store.Store) {
 	}
 	ok(t, a.Events().Publish(ctx(t), store.Event{Kind: store.EvWaiter, Name: "zed"}))
 	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvWaiter && ev.Name == "zed" })
-	// Appends from both replicas interleave without gaps.
-	var wg sync.WaitGroup
-	for _, s := range []store.Store{a, b} {
-		wg.Add(1)
-		go func(s store.Store) {
-			defer wg.Done()
-			for i := 0; i < 30; i++ {
-				if _, err := s.Append(context.Background(), store.NewMessage{Conv: r.ID, Author: "x", Person: "p", Text: fmt.Sprint(i), At: t0}); err != nil {
-					t.Error(err)
-					return
-				}
-			}
-		}(s)
-	}
-	wg.Wait()
+	// Appends from both replicas interleave without gaps, and a reader on
+	// either sees them in order.
+	stop := make(chan struct{})
+	done := readInOrder(b, r.ID, 61, stop)
+	appendMany(t, r.ID, 30, a, b)
+	awaitReader(t, done, stop)
 	msgs := must(a.Messages(ctx(t), r.ID, 0, 0, 100, false))
 	seqs := make([]int, len(msgs))
 	for i, m := range msgs {

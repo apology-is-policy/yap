@@ -215,7 +215,7 @@ func (s *Server) inbox(ctx context.Context, c *caller, me, ack string, wait int)
 	deadline := s.now().Add(time.Duration(wait) * time.Second)
 	var events <-chan store.Event
 	if wait > 0 {
-		ch, cancel := s.cfg.Store.Events().Subscribe()
+		ch, cancel := s.events.Subscribe()
 		defer cancel()
 		events = ch
 	}

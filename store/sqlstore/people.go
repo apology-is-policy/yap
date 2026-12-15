@@ -134,25 +134,29 @@ func scanName(sc interface{ Scan(...any) error }) (store.Name, error) {
 
 // ClaimName implements store.Store.
 func (s *Store) ClaimName(ctx context.Context, name, owner string, at time.Time) (store.Name, error) {
-	if _, err := s.exec(ctx, `INSERT INTO names (`+nameCols+`) VALUES (?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
-		name, owner, store.KindAgent, ms(at), ms(at)); err != nil {
-		return store.Name{}, err
-	}
-	n, err := scanName(s.row(ctx, "SELECT "+nameCols+" FROM names WHERE name = ?", name))
-	if err != nil {
-		return n, notFound(err)
-	}
-	if n.Owner != owner {
-		return n, store.ErrTaken
-	}
-	// Record activity at most once a minute.
-	if at.Sub(n.LastActive) >= time.Minute {
-		if _, err := s.exec(ctx, "UPDATE names SET last_active = ? WHERE name = ?", ms(at), name); err != nil {
-			return n, err
+	var n store.Name
+	err := s.tx(ctx, func(t *txn) error {
+		if _, err := t.exec(ctx, `INSERT INTO names (`+nameCols+`) VALUES (?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`,
+			name, owner, store.KindAgent, ms(at), ms(at)); err != nil {
+			return err
 		}
-		n.LastActive = at.UTC().Truncate(time.Millisecond)
-	}
-	return n, nil
+		var err error
+		if n, err = scanName(t.row(ctx, "SELECT "+nameCols+" FROM names WHERE name = ?", name)); err != nil {
+			return notFound(err)
+		}
+		if n.Owner != owner {
+			return store.ErrTaken
+		}
+		// Record activity at most once a minute.
+		if at.Sub(n.LastActive) >= time.Minute {
+			if _, err := t.exec(ctx, "UPDATE names SET last_active = ? WHERE name = ?", ms(at), name); err != nil {
+				return err
+			}
+			n.LastActive = at.UTC().Truncate(time.Millisecond)
+		}
+		return nil
+	})
+	return n, err
 }
 
 // LookupName implements store.Store.

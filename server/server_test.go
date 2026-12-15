@@ -447,16 +447,40 @@ func (down) Authenticate(context.Context, *http.Request) (auth.Identity, error) 
 	return auth.Identity{}, fmt.Errorf("directory: %w", errors.New("connection refused"))
 }
 
+type longID struct{}
+
+func (longID) Authenticate(context.Context, *http.Request) (auth.Identity, error) {
+	return auth.Identity{ID: strings.Repeat("x", 201), User: "x", Person: true}, nil
+}
+
 func TestProviderUnavailable(t *testing.T) {
-	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(t.TempDir(), "y.db"), nil)
+	// An ID too long for storage keys is the provider's fault: 503.
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(t.TempDir(), "z.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	e := newEnvWith(t, st, down{}, "access: ['*']\n")
-	req, _ := http.NewRequest("GET", e.url+"/wake?me=x&session=s", nil)
+	el := newEnvWith(t, st, longID{}, "access: ['*']\n")
+	req, _ := http.NewRequest("GET", el.url+"/wake?me=x&session=s", nil)
 	req.Header.Set("Authorization", "Bearer whatever")
 	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 503 {
+		t.Fatalf("an over-long ID gave %d, want 503", res.StatusCode)
+	}
+
+	st2, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(t.TempDir(), "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	e := newEnvWith(t, st2, down{}, "access: ['*']\n")
+	req, _ = http.NewRequest("GET", e.url+"/wake?me=x&session=s", nil)
+	req.Header.Set("Authorization", "Bearer whatever")
+	res, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

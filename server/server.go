@@ -53,6 +53,7 @@ type Server struct {
 	ids     *identityCache
 	schemas *mcp.SchemaCache
 	mux     *http.ServeMux
+	events  store.Notifier
 }
 
 // New returns a server.
@@ -73,6 +74,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if s.now == nil {
 		s.now = time.Now
+	}
+	if s.events = cfg.Store.Events(); s.events == nil {
+		s.events = resyncEvery(resyncInterval)
 	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return s.mcpServer(callerFrom(r.Context()))
@@ -215,6 +219,9 @@ func (s *Server) identify(r *http.Request) (*caller, error) {
 	if id.ID == "" || id.User == "" {
 		return nil, fmt.Errorf("%w: the provider returned an identity without ID or User", auth.ErrUnavailable)
 	}
+	if len(id.ID) > maxIDLen {
+		return nil, fmt.Errorf("%w: the provider returned an ID longer than %d bytes", auth.ErrUnavailable, maxIDLen)
+	}
 	if !id.Expires.IsZero() && !id.Expires.After(now) {
 		return nil, auth.ErrUnauthenticated
 	}
@@ -290,3 +297,38 @@ func (ic *identityCache) put(k [32]byte, c *caller, until time.Time) {
 	}
 	ic.m[k] = cachedCaller{c: c, until: until}
 }
+
+// maxIDLen bounds a person's ID, which storage keeps in keys and indexes.
+const maxIDLen = 200
+
+// resyncInterval is how often waiting requests look again when the store
+// has no notifier.
+const resyncInterval = time.Second
+
+// resyncEvery stands in for a store without a notifier: every subscriber
+// hears EvResync at that interval, and waiting requests look again.
+type resyncEvery time.Duration
+
+func (d resyncEvery) Subscribe() (<-chan store.Event, func()) {
+	ch := make(chan store.Event, 1)
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(time.Duration(d))
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				select {
+				case ch <- store.Event{Kind: store.EvResync}:
+				default:
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return ch, func() { once.Do(func() { close(stop) }) }
+}
+
+func (resyncEvery) Publish(context.Context, store.Event) error { return nil }

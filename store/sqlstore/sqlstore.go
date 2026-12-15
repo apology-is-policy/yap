@@ -1,17 +1,27 @@
-// Package sqlstore implements store.Store on SQLite and Postgres with one set
-// of SQL statements and a small dialect layer.
+// Package sqlstore implements store.Store on SQL databases, with one set of
+// statements and a small [Dialect] for what differs between them.
 //
 // SQLite is the default: one process and one file, with nothing else to set
-// up. Postgres lets several identical replicas share one database; LISTEN and
-// NOTIFY carry events between them.
+// up. Postgres lets several identical replicas share one database. A database
+// of another kind needs a Dialect of its own, and [New].
+//
+// The statements are plain SQL: transactions; INSERT ... ON CONFLICT (...) DO
+// NOTHING; UPDATEs whose WHERE clause decides, checked by the number of rows
+// they changed; joins, NOT EXISTS and LIMIT. They need no RETURNING, SELECT
+// ... FOR UPDATE, advisory locks or LastInsertId, and no LISTEN and NOTIFY:
+// IDs come from counter rows, and events can travel through a table that
+// every process polls.
 package sqlstore
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	mrand "math/rand/v2"
 	"strconv"
 	"strings"
 	"time"
@@ -22,12 +32,67 @@ import (
 	"github.com/apology-is-policy/yap/store"
 )
 
+// Dialect describes a database to sqlstore.
+type Dialect struct {
+	// Name names the database in messages.
+	Name string
+	// Placeholder returns the placeholder of the n-th parameter, counting
+	// from 1, such as "$1". Without it, parameters are "?".
+	Placeholder func(n int) string
+	// Key, Text and Int are the column types of the schema. Key is text in
+	// keys and indexes, never longer than 255 bytes; Text is text of any
+	// length, never indexed; Int is a 64-bit integer.
+	Key, Text, Int string
+	// DDLInTransaction says that a schema statement may share a transaction
+	// with other statements. Without it, each schema statement runs on its
+	// own, and sqlstore records its progress after it.
+	DDLInTransaction bool
+	// Retryable reports whether an error means that the transaction lost a
+	// conflict with another one and should run again from the start. Such
+	// errors may come from any statement or from COMMIT. A database with
+	// optimistic concurrency reports conflicting writes this way, and often
+	// also a unique key that another transaction took first.
+	Retryable func(error) bool
+
+	// Events reach the other processes that serve Yap in one of three ways.
+	//
+	// With SingleProcess, only one process uses the database, and events
+	// stay in that process.
+	SingleProcess bool
+	// With Notify and Listen, the database carries them. Every transaction
+	// runs Notify once for each of its events, with the encoded event as
+	// its one parameter. Listen connects, calls ready once it receives,
+	// passes every payload it receives to deliver, and returns when the
+	// connection ends; sqlstore connects again.
+	Notify string
+	Listen func(ctx context.Context, ready func(), deliver func(payload string)) error
+	// Otherwise, every transaction writes its events to a table, and every
+	// process reads the new ones every PollInterval: 200 ms if zero.
+	PollInterval time.Duration
+}
+
+// SQLite is the dialect of SQLite, used by one process.
+func SQLite() Dialect {
+	return Dialect{
+		Name: "sqlite", Key: "TEXT", Text: "TEXT", Int: "INTEGER",
+		DDLInTransaction: true, SingleProcess: true,
+		Retryable: func(err error) bool {
+			// SQLITE_BUSY and SQLITE_LOCKED, when the busy timeout runs out.
+			var e interface{ Code() int }
+			return errors.As(err, &e) && (e.Code()&0xff == 5 || e.Code()&0xff == 6)
+		},
+	}
+}
+
 // Store is a store.Store backed by SQL.
 type Store struct {
-	db       *sql.DB
-	postgres bool
-	events   *notifier
-	log      *slog.Logger
+	db     *sql.DB
+	d      Dialect
+	events *notifier
+	log    *slog.Logger
+	// testHook, if set, runs before every COMMIT; its error stands for
+	// what COMMIT returns.
+	testHook func(t *txn) error
 }
 
 var _ store.Store = (*Store)(nil)
@@ -35,46 +100,73 @@ var _ store.Store = (*Store)(nil)
 // Open opens the storage named by dsn: "sqlite:PATH" or a Postgres URL
 // ("postgres://..." or "postgresql://..."). It creates or upgrades the schema.
 func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
-	if log == nil {
-		log = slog.Default()
-	}
-	var s *Store
 	switch {
 	case strings.HasPrefix(dsn, "sqlite:"):
 		path := strings.TrimPrefix(dsn, "sqlite:")
 		if path == "" || strings.Contains(path, "?") {
 			return nil, fmt.Errorf("storage: want sqlite:PATH, got %q", dsn)
 		}
-		// BEGIN IMMEDIATE makes writers queue for the lock instead of failing
-		// when a read transaction tries to become a write transaction.
-		db, err := sql.Open("sqlite", "file:"+path+
-			"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
+		db, err := OpenSQLite(path)
 		if err != nil {
 			return nil, err
 		}
-		db.SetMaxOpenConns(4)
-		s = &Store{db: db, log: log}
-		s.events = newNotifier(nil)
+		return New(ctx, db, SQLite(), log)
 	case strings.HasPrefix(dsn, "postgres://"), strings.HasPrefix(dsn, "postgresql://"):
 		db, err := sql.Open("pgx", dsn)
 		if err != nil {
 			return nil, err
 		}
 		db.SetMaxOpenConns(20)
-		s = &Store{db: db, postgres: true, log: log}
-		s.events = newNotifier(&pgListener{dsn: dsn, db: db, log: log})
-	default:
-		return nil, fmt.Errorf("storage: want sqlite:PATH or a postgres:// URL")
+		return New(ctx, db, Postgres(dsn), log)
 	}
-	if err := s.db.PingContext(ctx); err != nil {
-		s.db.Close()
+	return nil, fmt.Errorf("storage: want sqlite:PATH or a postgres:// URL")
+}
+
+// OpenSQLite opens a SQLite database file the way Open does.
+func OpenSQLite(path string) (*sql.DB, error) {
+	// BEGIN IMMEDIATE makes writers queue for the lock instead of failing
+	// when a read transaction tries to become a write transaction.
+	db, err := sql.Open("sqlite", "file:"+path+
+		"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(4)
+	return db, nil
+}
+
+// New returns a store on db, which it then owns, and creates or upgrades the
+// schema. Settings that every connection needs belong in db, for example
+// through a driver.Connector.
+func New(ctx context.Context, db *sql.DB, d Dialect, log *slog.Logger) (*Store, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	switch {
+	case d.Key == "" || d.Text == "" || d.Int == "":
+		db.Close()
+		return nil, errors.New("storage: the dialect needs the types Key, Text and Int")
+	case (d.Notify == "") != (d.Listen == nil):
+		db.Close()
+		return nil, errors.New("storage: the dialect needs both Notify and Listen, or neither")
+	}
+	if d.PollInterval <= 0 {
+		d.PollInterval = 200 * time.Millisecond
+	}
+	s := &Store{db: db, d: d, log: log}
+	s.events = newNotifier(s)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("storage: %w", err)
 	}
 	if err := s.migrate(ctx); err != nil {
-		s.db.Close()
+		db.Close()
 		return nil, fmt.Errorf("storage: %w", err)
 	}
-	s.events.start()
+	if err := s.events.start(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("storage: %w", err)
+	}
 	return s, nil
 }
 
@@ -87,10 +179,10 @@ func (s *Store) Close() error {
 // Events implements store.Store.
 func (s *Store) Events() store.Notifier { return s.events }
 
-// q rewrites ? placeholders for Postgres. The statements in this package
+// q rewrites ? placeholders for the dialect. The statements in this package
 // never contain ? inside string literals.
 func (s *Store) q(query string) string {
-	if !s.postgres {
+	if s.d.Placeholder == nil {
 		return query
 	}
 	var b strings.Builder
@@ -98,8 +190,7 @@ func (s *Store) q(query string) string {
 	for i := 0; i < len(query); i++ {
 		if query[i] == '?' {
 			n++
-			b.WriteByte('$')
-			b.WriteString(strconv.Itoa(n))
+			b.WriteString(s.d.Placeholder(n))
 			continue
 		}
 		b.WriteByte(query[i])
@@ -107,42 +198,77 @@ func (s *Store) q(query string) string {
 	return b.String()
 }
 
-// querier is what *sql.DB and *sql.Tx have in common.
+// querier runs a query in a transaction or outside one.
 type querier interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	query(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// tx runs fn in a transaction. Events queued with emit are sent when the
-// transaction commits.
+// errConflict means that a transaction found another one in its way; it runs
+// again.
+var errConflict = errors.New("conflict with another transaction")
+
+// maxAttempts bounds how often a transaction runs again after conflicts.
+const maxAttempts = 50
+
+// tx runs fn in a transaction, and runs it again from the start while it
+// loses conflicts with other transactions. fn must therefore set its results
+// afresh on every run. Events queued with emit are sent when the transaction
+// commits.
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
+	for attempt := 1; ; attempt++ {
+		err := s.try(ctx, fn)
+		if err == nil || attempt == maxAttempts || !s.retryable(err) {
+			return err
+		}
+		wait := time.Duration(mrand.Int64N(int64(min(time.Millisecond<<min(attempt, 7), 50*time.Millisecond)))) + time.Millisecond
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (s *Store) retryable(err error) bool {
+	if errors.Is(err, errConflict) {
+		return true
+	}
+	for _, mine := range []error{errDuplicate, store.ErrNotFound, store.ErrExists, store.ErrTaken, store.ErrArchived,
+		context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, mine) {
+			return false
+		}
+	}
+	return s.d.Retryable != nil && s.d.Retryable(err)
+}
+
+// try runs fn in one transaction. A statement that failed aborts the
+// transaction even if fn went on: some databases report a successful COMMIT
+// after a failed statement and write nothing.
+func (s *Store) try(ctx context.Context, fn func(t *txn) error) error {
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	t := &txn{s: s, tx: sqlTx}
-	if err := fn(t); err != nil {
+	err = fn(t)
+	if err == nil {
+		err = t.failed
+	}
+	if err == nil {
+		err = s.events.write(ctx, t)
+	}
+	if err == nil && s.testHook != nil {
+		err = s.testHook(t)
+	}
+	if err != nil {
 		sqlTx.Rollback()
 		return err
-	}
-	if s.postgres {
-		// NOTIFY inside the transaction is delivered when it commits.
-		for _, ev := range t.events {
-			if _, err := sqlTx.ExecContext(ctx, "SELECT pg_notify('yap', $1)", encodeEvent(ev)); err != nil {
-				sqlTx.Rollback()
-				return err
-			}
-		}
 	}
 	if err := sqlTx.Commit(); err != nil {
 		return err
 	}
-	if !s.postgres {
-		for _, ev := range t.events {
-			s.events.local(ev)
-		}
-	}
+	s.events.committed(t.events)
 	return nil
 }
 
@@ -150,21 +276,74 @@ type txn struct {
 	s      *Store
 	tx     *sql.Tx
 	events []store.Event
+	failed error // the first statement that failed
+}
+
+func (t *txn) fail(err error) {
+	if err != nil && t.failed == nil && !errors.Is(err, sql.ErrNoRows) {
+		t.failed = err
+	}
 }
 
 func (t *txn) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return t.tx.ExecContext(ctx, t.s.q(query), args...)
+	r, err := t.tx.ExecContext(ctx, t.s.q(query), args...)
+	t.fail(err)
+	return r, err
+}
+
+// changed runs a statement and returns how many rows it changed.
+func (t *txn) changed(ctx context.Context, query string, args ...any) (int64, error) {
+	r, err := t.exec(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := r.RowsAffected()
+	t.fail(err)
+	return n, err
 }
 
 func (t *txn) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return t.tx.QueryContext(ctx, t.s.q(query), args...)
+	rows, err := t.tx.QueryContext(ctx, t.s.q(query), args...)
+	t.fail(err)
+	return rows, err
 }
 
-func (t *txn) row(ctx context.Context, query string, args ...any) *sql.Row {
-	return t.tx.QueryRowContext(ctx, t.s.q(query), args...)
+// row is a *sql.Row whose error, other than sql.ErrNoRows, fails the
+// transaction.
+type row struct {
+	t *txn
+	r *sql.Row
+}
+
+func (r row) Scan(dest ...any) error {
+	err := r.r.Scan(dest...)
+	r.t.fail(err)
+	return err
+}
+
+func (t *txn) row(ctx context.Context, query string, args ...any) row {
+	return row{t, t.tx.QueryRowContext(ctx, t.s.q(query), args...)}
 }
 
 func (t *txn) emit(ev store.Event) { t.events = append(t.events, ev) }
+
+// nextID takes the next number of a counter: "conv", "msg" or "event".
+// Numbers are taken in commit order, because transactions that take one wait
+// for each other or conflict.
+func (t *txn) nextID(ctx context.Context, counter string) (int64, error) {
+	n, err := t.changed(ctx, "UPDATE counters SET n = n + 1 WHERE k = ?", counter)
+	if err != nil {
+		return 0, err
+	}
+	if n != 1 {
+		err := fmt.Errorf("counter %q is missing", counter)
+		t.fail(err)
+		return 0, err
+	}
+	var id int64
+	err = t.row(ctx, "SELECT n FROM counters WHERE k = ?", counter).Scan(&id)
+	return id, err
+}
 
 func (s *Store) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	return s.db.QueryContext(ctx, s.q(query), args...)
@@ -174,8 +353,55 @@ func (s *Store) row(ctx context.Context, query string, args ...any) *sql.Row {
 	return s.db.QueryRowContext(ctx, s.q(query), args...)
 }
 
-func (s *Store) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return s.db.ExecContext(ctx, s.q(query), args...)
+// SelfCheck checks what the conformance suite cannot see through
+// store.Store: that a statement that fails inside a transaction aborts the
+// transaction, even if the code goes on and commits. storetest runs it.
+func (s *Store) SelfCheck(ctx context.Context) error {
+	b := make([]byte, 6)
+	rand.Read(b)
+	probe := func(fail bool) (string, error) {
+		k := "selfcheck-" + hex.EncodeToString(b) + strconv.FormatBool(fail)
+		var inserted error = errors.New("not run")
+		err := s.try(ctx, func(t *txn) error {
+			_, inserted = t.exec(ctx, "INSERT INTO meta (k, v) VALUES (?, 'x')", k)
+			if fail {
+				// The error is ignored on purpose, as a mistake would.
+				t.exec(ctx, "UPDATE no_such_table SET v = 1")
+			}
+			return nil
+		})
+		if inserted != nil {
+			return k, fmt.Errorf("self check: %w", inserted)
+		}
+		return k, err
+	}
+	written := func(k string) (bool, error) {
+		var v string
+		err := s.row(ctx, "SELECT v FROM meta WHERE k = ?", k).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	// The probe itself works: without a failure, the row is written.
+	k, err := probe(false)
+	if err != nil {
+		return err
+	}
+	if ok, err := written(k); err != nil || !ok {
+		return fmt.Errorf("self check: a plain transaction wrote nothing (%v)", err)
+	}
+	s.tx(ctx, func(t *txn) error { _, err := t.exec(ctx, "DELETE FROM meta WHERE k = ?", k); return err })
+	// With a failed statement, the transaction reports an error and writes
+	// nothing.
+	k, err = probe(true)
+	if err == nil {
+		return errors.New("self check: a transaction with a failed statement reported success")
+	}
+	if ok, err := written(k); err != nil || ok {
+		return fmt.Errorf("self check: a transaction with a failed statement wrote its other changes (%v)", err)
+	}
+	return nil
 }
 
 func ms(t time.Time) int64 { return t.UnixMilli() }

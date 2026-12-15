@@ -2,8 +2,9 @@
 //
 // The operations are Yap's own, such as "append a message and record the
 // notices it causes" or "claim a name"; Store is not a general key-value
-// layer. Package sqlstore implements it for SQLite and Postgres, and package
-// storetest holds the conformance suite that any implementation must pass.
+// layer. Package sqlstore implements it for SQLite, Postgres and, with a
+// dialect of their own, other SQL databases. Package storetest holds the
+// conformance suite that any implementation must pass.
 package store
 
 import (
@@ -85,7 +86,10 @@ type Conversation struct {
 
 // Message is one message. Messages are append-only.
 type Message struct {
-	ID      int64 // increasing across all conversations
+	// ID is unique, and within a conversation increases with Seq. IDs of
+	// different conversations need not be in any order, so a store may
+	// assign them itself.
+	ID      int64
 	Conv    int64
 	Seq     int64 // 1, 2, 3... within the conversation, in commit order
 	Author  string
@@ -297,7 +301,9 @@ type Store interface {
 	// as woken by session, and returns them. Each notice is claimed once.
 	ClaimWakes(ctx context.Context, name, session string, since, at time.Time) ([]NoticeMessage, error)
 
-	// Events returns the notifier that carries this store's events.
+	// Events returns the notifier that carries this store's events, or nil
+	// if the store has none. Without one, Yap's waiting requests look again
+	// every second.
 	Events() Notifier
 	// Close releases the store.
 	Close() error

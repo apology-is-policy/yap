@@ -8,7 +8,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/apology-is-policy/yap/store"
 	"github.com/apology-is-policy/yap/store/sqlstore"
@@ -25,6 +27,88 @@ func TestSQLite(t *testing.T) {
 			return s
 		},
 	})
+}
+
+// shared is SQLite as a database of the third kind would use it: several
+// processes, events through the events table, and schema statements outside
+// transactions.
+func shared() sqlstore.Dialect {
+	d := sqlstore.SQLite()
+	d.SingleProcess = false
+	d.DDLInTransaction = false
+	d.PollInterval = 20 * time.Millisecond
+	return d
+}
+
+func openShared(t *testing.T, path string) store.Store {
+	db, err := sqlstore.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := sqlstore.New(t.Context(), db, shared(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestSQLiteShared(t *testing.T) {
+	paths := map[store.Store]string{}
+	storetest.Run(t, storetest.Factory{
+		New: func(t *testing.T) store.Store {
+			path := filepath.Join(t.TempDir(), "yap.db")
+			s := openShared(t, path)
+			paths[s] = path
+			return s
+		},
+		Replica: func(t *testing.T, s store.Store) store.Store { return openShared(t, paths[s]) },
+	})
+}
+
+// Processes that start together on a new database take turns creating the
+// schema.
+func TestConcurrentStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "yap.db")
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			db, err := sqlstore.OpenSQLite(path)
+			if err != nil {
+				errs <- err
+				return
+			}
+			s, err := sqlstore.New(context.Background(), db, shared(), nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			s.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func TestDialectChecks(t *testing.T) {
+	for name, d := range map[string]sqlstore.Dialect{
+		"no types":  {Name: "x"},
+		"half push": func() sqlstore.Dialect { d := sqlstore.SQLite(); d.Notify = "SELECT 1"; return d }(),
+	} {
+		db, err := sqlstore.OpenSQLite(filepath.Join(t.TempDir(), "yap.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, err := sqlstore.New(t.Context(), db, d, nil); err == nil {
+			s.Close()
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }
 
 func TestSQLiteReopen(t *testing.T) {
@@ -98,5 +182,29 @@ func TestPostgres(t *testing.T) {
 	storetest.Run(t, storetest.Factory{
 		New:     func(t *testing.T) store.Store { return open(t, fresh(t)) },
 		Replica: func(t *testing.T, s store.Store) store.Store { return open(t, dsns[s]) },
+	})
+	// Postgres without NOTIFY: events through the events table, schema
+	// statements outside transactions.
+	t.Run("Polling", func(t *testing.T) {
+		polling := func(t *testing.T, dsn string) store.Store {
+			db, err := sql.Open("pgx", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := sqlstore.Postgres(dsn)
+			d.Notify, d.Listen = "", nil
+			d.DDLInTransaction = false
+			d.PollInterval = 20 * time.Millisecond
+			s, err := sqlstore.New(t.Context(), db, d, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dsns[s] = dsn
+			return s
+		}
+		storetest.Run(t, storetest.Factory{
+			New:     func(t *testing.T) store.Store { return polling(t, fresh(t)) },
+			Replica: func(t *testing.T, s store.Store) store.Store { return polling(t, dsns[s]) },
+		})
 	})
 }

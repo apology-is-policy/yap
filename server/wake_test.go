@@ -17,6 +17,7 @@ import (
 
 	"github.com/apology-is-policy/yap/auth/token"
 	"github.com/apology-is-policy/yap/server"
+	"github.com/apology-is-policy/yap/store"
 	"github.com/apology-is-policy/yap/store/sqlstore"
 )
 
@@ -104,6 +105,39 @@ func TestWakeEndpoint(t *testing.T) {
 	// Another person cannot wait for bob's agent.
 	if r := e.wake("alice", "bot", "s3", "1-cc"); r.code != 400 || !strings.Contains(r.body, "belongs to @bob") {
 		t.Fatalf("alice waiting as bot: %d %q", r.code, r.body)
+	}
+}
+
+// silent hides its store's notifier, as a store without one would.
+type silent struct{ store.Store }
+
+func (silent) Events() store.Notifier { return nil }
+
+// Without a notifier, waiting requests look again every second.
+func TestWakeWithoutNotifier(t *testing.T) {
+	dir := t.TempDir()
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(dir, "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tf := filepath.Join(dir, "tokens")
+	os.WriteFile(tf, []byte(tokens), 0o600)
+	prov, err := token.Load(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, silent{st}, prov, basePolicy, func(c *server.Config) { c.WakeHold = 20 * time.Second })
+	e.ok("bob", "rooms", map[string]any{"me": "bot"})
+	w := e.wakeAsync("bob", "bot", "s1", "1001-aa")
+	time.Sleep(300 * time.Millisecond)
+	e.ok("alice", "post", map[string]any{"me": "rev", "room": "general", "text": "@bot hello"})
+	start := time.Now()
+	if r := await(t, w, 5*time.Second); r.code != 200 {
+		t.Fatalf("wake: %d %q", r.code, r.body)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("the wake took %v", d)
 	}
 }
 

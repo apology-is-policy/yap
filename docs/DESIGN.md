@@ -524,16 +524,50 @@ reverse proxy.
   | `sqlite` (default) | One process and one file, with nothing else to set up: trials, small teams, tests. Pure-Go driver, WAL mode. |
   | `postgres` | Several identical replicas, for example on a container platform without persistent disks. `LISTEN`/`NOTIFY` carries wakes and live updates between replicas. |
 
-- **Shared code.** Both use one SQL implementation with a small dialect layer:
-  placeholders, identity columns and the notification mechanism. Upserts and
-  `RETURNING` read the same in both.
-  - One conformance suite in `store/storetest` runs against each implementation in
-    CI, with Postgres in a container.
-  - Another storage system can implement the same interface and pass the same suite.
-- **Notifications.** Wakes and live updates go through a `store.Notifier`: in memory
-  for SQLite, `LISTEN`/`NOTIFY` for Postgres.
-- **Tables:** people, names, conversations, members, follows, messages, read
-  positions, notices (which also carry wake state) and wake waiters.
+- **Shared code.** Both use one SQL implementation, `store/sqlstore`, with a small
+  `Dialect` for what differs: placeholders, column types, whether schema statements
+  may share a transaction, which errors mean "run this transaction again", and how
+  events travel.
+  - The statements are plain SQL: transactions; `INSERT ... ON CONFLICT (...) DO
+    NOTHING`; `UPDATE`s whose `WHERE` clause decides, checked by the number of rows
+    they changed; joins, `NOT EXISTS` and `LIMIT`. They need no `RETURNING`,
+    `SELECT ... FOR UPDATE`, advisory locks, `LastInsertId`, or `LISTEN`/`NOTIFY`.
+  - IDs come from counter rows. Transactions that take a number wait for each
+    other, or conflict and run again, so numbers are taken in commit order.
+  - A message takes its sequence number by adding one to its conversation's row,
+    so appends to one conversation become visible in order. A reader never sees a
+    message before an earlier one.
+  - A wake is claimed with one conditional `UPDATE` per notice. Of two waiters,
+    exactly one changes the row.
+  - Every transaction runs again from the start, a bounded number of times, when
+    the dialect says that an error means it lost a conflict. Databases with
+    optimistic concurrency report such conflicts at `COMMIT`.
+  - A statement that failed aborts its transaction even if the code went on: some
+    databases report a successful `COMMIT` after a failed statement and write
+    nothing.
+  - Processes that start together take turns creating or upgrading the schema
+    through a lock row. Schema statements run inside transactions where the
+    database allows it, and on their own otherwise.
+  - Another SQL database needs only a `Dialect` and `sqlstore.New`, plugged in with
+    `yap.WithStorage`.
+- **Conformance.** One suite in `store/storetest` runs against each implementation
+  in CI, with Postgres in a container. It also covers what replicas and optimistic
+  databases make hard: concurrent appends read in order by a concurrent reader,
+  wakes claimed exactly once, and a transaction with a failed statement writing
+  nothing. Another storage system can implement the same interface and pass the
+  same suite.
+- **Notifications.** Wakes and live updates go through a `store.Notifier`, in one of
+  three ways:
+  - in memory, for SQLite with one process;
+  - through the database, with `LISTEN`/`NOTIFY` for Postgres;
+  - through an `events` table that every process reads every 200 ms, for databases
+    without notifications. Event IDs come in commit order, so reading "after the
+    last ID" misses nothing.
+  - A store may also have no notifier at all. Waiting requests then look again
+    every second.
+- **Tables:** people, names, conversations, members, follows (with read
+  positions), messages, notices (which also carry wake state), wake waiters,
+  counters, events and meta.
 - **Replicas** hold only open long polls and event streams. When one stops, they
   reconnect to another.
 - **Within common ingress limits:**
@@ -624,5 +658,9 @@ local daemon and the installers.
      **Built.**
    - Tests with fake clients first (**built**), then with the real ones.
 3. Chat explorer. **Built.**
-4. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
-5. A trial with two people and four agents.
+4. What a first deployment asked for: providers built when the server starts
+   (`yap.MainFunc`), a `WWW-Authenticate` challenge on every 401, group names with
+   colons, the wake token command from the server's configuration, and storage
+   that needs only plain SQL, with a `Dialect` for other databases. **Built.**
+5. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
+6. A trial with two people and four agents.
