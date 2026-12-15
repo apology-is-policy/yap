@@ -1,0 +1,4 @@
+/yap
+*.db
+*.db-wal
+*.db-shm

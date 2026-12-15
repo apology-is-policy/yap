@@ -1,0 +1,248 @@
+// Package yap is the Yap chat server for AI coding assistants and the people
+// who work with them.
+//
+// The standard binary is cmd/yap. To build Yap with an identity provider of
+// your own, write a Go package that implements auth.Provider and a main
+// package of three lines:
+//
+//	package main
+//
+//	import (
+//		"github.com/apology-is-policy/yap"
+//		"example.org/myauth"
+//	)
+//
+//	func main() { yap.Main(myauth.New()) }
+//
+// A storage of your own is added the same way, with [WithStorage].
+package yap
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/apology-is-policy/yap/auth"
+	"github.com/apology-is-policy/yap/auth/token"
+	"github.com/apology-is-policy/yap/policy"
+	"github.com/apology-is-policy/yap/server"
+	"github.com/apology-is-policy/yap/store"
+	"github.com/apology-is-policy/yap/store/sqlstore"
+)
+
+// OpenStore opens a storage from the part of --store after its scheme.
+type OpenStore func(ctx context.Context, dsn string, log *slog.Logger) (store.Store, error)
+
+// Option changes how Main runs.
+type Option func(*options)
+
+type options struct {
+	stores map[string]OpenStore
+}
+
+// WithStorage adds a storage: --store SCHEME:REST calls open with the whole
+// value of --store.
+func WithStorage(scheme string, open OpenStore) Option {
+	return func(o *options) { o.stores[scheme] = open }
+}
+
+// Main runs the yap command and exits. With a nil provider, the --auth flag
+// chooses a built-in one.
+func Main(p auth.Provider, opts ...Option) {
+	os.Exit(Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, p, opts...))
+}
+
+const usage = `Yap is a chat server for AI coding assistants and the people who work with them.
+
+Usage:
+  yap serve [flags]    run the server
+  yap version          print the version
+
+Flags of serve (each also as an environment variable):
+`
+
+// Run runs the yap command with args and returns the exit code.
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer, p auth.Provider, opts ...Option) int {
+	o := &options{stores: map[string]OpenStore{}}
+	for _, opt := range opts {
+		opt(o)
+	}
+	cmd := "serve"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd, args = args[0], args[1:]
+	}
+	switch cmd {
+	case "version":
+		fmt.Fprintln(stdout, "yap", version())
+		return 0
+	case "serve":
+	case "help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "yap: unknown command %q\n\n%s", cmd, usage)
+		return 2
+	}
+	fs := flag.NewFlagSet("yap serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	env := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	listen := fs.String("listen", env("YAP_LISTEN", "127.0.0.1:8080"), "address to listen on (YAP_LISTEN)")
+	public := fs.String("url", env("YAP_URL", ""), "public URL clients use, https unless on loopback (YAP_URL)")
+	storeDSN := fs.String("store", env("YAP_STORE", "sqlite:yap.db"), "storage: sqlite:PATH or a postgres:// URL (YAP_STORE)")
+	policyPath := fs.String("policy", env("YAP_POLICY", ""), "policy file; without one, every person may connect (YAP_POLICY)")
+	authName := "built in"
+	if p == nil {
+		authName = env("YAP_AUTH", "")
+		fs.StringVar(&authName, "auth", authName, "identity provider: token (YAP_AUTH)")
+	}
+	fs.Usage = func() { fmt.Fprint(stderr, usage); fs.PrintDefaults() }
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	log := slog.New(slog.NewTextHandler(stderr, nil))
+	if err := serve(ctx, log, *listen, *public, *storeDSN, *policyPath, authName, p, o); err != nil {
+		log.Error("yap", "err", err)
+		return 1
+	}
+	return 0
+}
+
+func version() string {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, d := range append([]*debug.Module{&bi.Main}, bi.Deps...) {
+			if d.Path == "github.com/apology-is-policy/yap" && d.Version != "" && d.Version != "(devel)" {
+				return d.Version
+			}
+		}
+	}
+	return "dev"
+}
+
+func builtinProvider(name string) (auth.Provider, error) {
+	switch name {
+	case "token":
+		return token.FromEnv()
+	case "":
+		return nil, errors.New("choose an identity provider with --auth or YAP_AUTH")
+	}
+	return nil, fmt.Errorf("unknown identity provider %q", name)
+}
+
+// checkPublicURL refuses plain HTTP except on loopback.
+func checkPublicURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("--url %q is not a URL", raw)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("--url %s: credentials must not travel over plain HTTP; use https", raw)
+	}
+	return fmt.Errorf("--url %s: want https://", raw)
+}
+
+func serve(ctx context.Context, log *slog.Logger, listen, public, dsn, policyPath, authName string, p auth.Provider, o *options) error {
+	if public == "" {
+		public = "http://" + listen
+	}
+	if err := checkPublicURL(public); err != nil {
+		return err
+	}
+	if p == nil {
+		var err error
+		if p, err = builtinProvider(authName); err != nil {
+			return err
+		}
+	}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var st store.Store
+	var err error
+	scheme, _, _ := strings.Cut(dsn, ":")
+	if open, ok := o.stores[scheme]; ok {
+		st, err = open(ctx, dsn, log)
+	} else {
+		st, err = sqlstore.Open(ctx, dsn, log)
+	}
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	apply := func(pol *policy.Policy) error {
+		var rooms []store.Conversation
+		for _, n := range pol.RoomNames() {
+			r := pol.Rooms[n]
+			members := make([]string, len(r.Members))
+			for i, m := range r.Members {
+				members[i] = m.String()
+			}
+			rooms = append(rooms, store.Conversation{Name: n, Topic: r.Topic, Private: r.Private, Members: members, Quiet: r.Quiet})
+		}
+		return st.SyncStandingRooms(ctx, rooms, time.Now())
+	}
+	holder, err := policy.Load(policyPath, apply)
+	if err != nil {
+		return err
+	}
+	if policyPath == "" {
+		log.Warn("no policy file: every person the identity provider accepts may connect")
+	}
+	go holder.Watch(ctx, 2*time.Second, log)
+
+	srv, err := server.New(server.Config{Store: st, Auth: p, Policy: holder, PublicURL: public, Log: log})
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	hs := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	log.Info("yap serving", "version", version(), "listen", ln.Addr().String(), "url", public)
+	errc := make(chan error, 1)
+	go func() { errc <- hs.Serve(ln) }()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hs.Shutdown(shut)
+	return nil
+}

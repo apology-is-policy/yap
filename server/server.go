@@ -1,0 +1,283 @@
+// Package server is Yap's HTTP server: the MCP endpoint, the wake endpoint,
+// and the authentication in front of both.
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/apology-is-policy/yap/auth"
+	"github.com/apology-is-policy/yap/internal/name"
+	"github.com/apology-is-policy/yap/policy"
+	"github.com/apology-is-policy/yap/store"
+)
+
+// Version is reported to MCP clients.
+var Version = "dev"
+
+// Config holds what the server needs.
+type Config struct {
+	Store  store.Store
+	Auth   auth.Provider
+	Policy *policy.Holder
+	// PublicURL is where clients reach the server, for example
+	// https://yap.example. It is used in texts and wake set-up.
+	PublicURL string
+	Log       *slog.Logger
+	// Now returns the current time; tests replace it.
+	Now func() time.Time
+	// WakeHold is how long /wake holds a request; 50 seconds if zero.
+	WakeHold time.Duration
+}
+
+// Server serves Yap.
+type Server struct {
+	cfg     Config
+	log     *slog.Logger
+	now     func() time.Time
+	ids     *identityCache
+	schemas *mcp.SchemaCache
+	mux     *http.ServeMux
+}
+
+// New returns a server.
+func New(cfg Config) (*Server, error) {
+	if cfg.Store == nil || cfg.Auth == nil || cfg.Policy == nil {
+		return nil, errors.New("server: Store, Auth and Policy are required")
+	}
+	s := &Server{
+		cfg:     cfg,
+		log:     cfg.Log,
+		now:     cfg.Now,
+		ids:     newIdentityCache(10000),
+		schemas: mcp.NewSchemaCache(),
+		mux:     http.NewServeMux(),
+	}
+	if s.log == nil {
+		s.log = slog.Default()
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		return s.mcpServer(callerFrom(r.Context()))
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: s.log})
+
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintln(w, "ok")
+	})
+	s.mux.Handle("/mcp", s.authenticate(mcpHandler))
+	s.mux.Handle("GET /wake", s.authenticate(http.HandlerFunc(s.serveWake)))
+	s.mux.HandleFunc("GET /yap-wake.mjs", s.serveScript)
+	if rm, ok := cfg.Auth.(auth.ResourceMetadata); ok {
+		s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(rm.ProtectedResource())
+		})
+	}
+	if l, ok := cfg.Auth.(auth.Login); ok {
+		s.mux.Handle("/login/", l.LoginHandler())
+	}
+	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "Yap %s. Assistants connect to %s/mcp.\n", Version, strings.TrimRight(s.cfg.PublicURL, "/"))
+	})
+	return s, nil
+}
+
+// Handler returns the server's HTTP handler.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		rec := &statusRecorder{ResponseWriter: w, status: 200}
+		start := s.now()
+		s.mux.ServeHTTP(rec, r)
+		if r.URL.Path == "/healthz" {
+			return
+		}
+		who := ""
+		if c := callerFrom(r.Context()); c != nil {
+			who = c.person.ID
+		}
+		if c := rec.caller; c != nil {
+			who = c.person.ID
+		}
+		s.log.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status,
+			"person", who, "ms", s.now().Sub(start).Milliseconds())
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	caller *caller
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// caller is the authenticated person behind a request.
+type caller struct {
+	id     auth.Identity
+	person store.Person
+}
+
+func (c *caller) principal() policy.Principal {
+	return policy.Principal{User: c.id.User, Groups: c.id.Groups, Person: c.id.Person}
+}
+
+type callerKey struct{}
+
+func callerFrom(ctx context.Context) *caller {
+	c, _ := ctx.Value(callerKey{}).(*caller)
+	return c
+}
+
+// authenticate puts the caller in the request's context, or answers 401,
+// 403 or 503.
+func (s *Server) authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := s.identify(r)
+		switch {
+		case errors.Is(err, auth.ErrUnauthenticated):
+			if ch, ok := s.cfg.Auth.(auth.Challenger); ok {
+				ch.Challenge(w, r)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="yap"`)
+			http.Error(w, "missing or invalid credential", http.StatusUnauthorized)
+			return
+		case err != nil:
+			s.log.Warn("identity provider", "err", err)
+			w.Header().Set("Retry-After", "15")
+			http.Error(w, "identity service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if rec, ok := w.(*statusRecorder); ok {
+			rec.caller = c
+		}
+		if !s.cfg.Policy.Current().Admits(c.principal()) {
+			http.Error(w, fmt.Sprintf("%s is not admitted by this Yap's policy", c.id.User), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, c)))
+	})
+}
+
+// identify returns the caller, from the cache or from the provider.
+func (s *Server) identify(r *http.Request) (*caller, error) {
+	now := s.now()
+	var key [32]byte
+	cred := r.Header.Get("Authorization")
+	if cred != "" {
+		key = sha256.Sum256([]byte(cred))
+		if c, ok := s.ids.get(key, now); ok {
+			return c, nil
+		}
+	}
+	id, err := s.cfg.Auth.Authenticate(r.Context(), r)
+	if err != nil {
+		if errors.Is(err, auth.ErrUnauthenticated) {
+			return nil, auth.ErrUnauthenticated
+		}
+		return nil, fmt.Errorf("%w: %v", auth.ErrUnavailable, err)
+	}
+	id.User = strings.ToLower(strings.TrimSpace(id.User))
+	if id.ID == "" || id.User == "" {
+		return nil, fmt.Errorf("%w: the provider returned an identity without ID or User", auth.ErrUnavailable)
+	}
+	if !id.Expires.IsZero() && !id.Expires.After(now) {
+		return nil, auth.ErrUnauthenticated
+	}
+	groups := make([]string, 0, len(id.Groups))
+	for _, g := range id.Groups {
+		if g = strings.ToLower(strings.TrimSpace(g)); g != "" && !slices.Contains(groups, g) {
+			groups = append(groups, g)
+		}
+	}
+	slices.Sort(groups)
+	id.Groups = groups
+	p, err := s.cfg.Store.SeePerson(r.Context(), store.Person{
+		ID: id.ID, User: id.User, Display: id.Name, Person: id.Person, Groups: id.Groups, Handle: name.Handle(id.User),
+	}, now)
+	if err != nil {
+		return nil, fmt.Errorf("%w: storage: %v", auth.ErrUnavailable, err)
+	}
+	c := &caller{id: id, person: p}
+	if cred != "" {
+		until := now.Add(10 * time.Minute)
+		if !id.Expires.IsZero() && id.Expires.Before(until) {
+			until = id.Expires
+		}
+		s.ids.put(key, c, until)
+	}
+	return c, nil
+}
+
+// identityCache maps credential hashes to callers. It never holds the
+// credentials themselves.
+type identityCache struct {
+	mu  sync.Mutex
+	max int
+	m   map[[32]byte]cachedCaller
+}
+
+type cachedCaller struct {
+	c     *caller
+	until time.Time
+}
+
+func newIdentityCache(max int) *identityCache {
+	return &identityCache{max: max, m: map[[32]byte]cachedCaller{}}
+}
+
+func (ic *identityCache) get(k [32]byte, now time.Time) (*caller, bool) {
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	e, ok := ic.m[k]
+	if !ok || !now.Before(e.until) {
+		delete(ic.m, k)
+		return nil, false
+	}
+	return e.c, true
+}
+
+func (ic *identityCache) put(k [32]byte, c *caller, until time.Time) {
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	if len(ic.m) >= ic.max {
+		// Drop expired entries; if that frees nothing, drop everything.
+		now := time.Now()
+		for k, e := range ic.m {
+			if !now.Before(e.until) {
+				delete(ic.m, k)
+			}
+		}
+		if len(ic.m) >= ic.max {
+			clear(ic.m)
+		}
+	}
+	ic.m[k] = cachedCaller{c: c, until: until}
+}

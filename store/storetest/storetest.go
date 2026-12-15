@@ -1,0 +1,840 @@
+// Package storetest is the conformance suite for store.Store. Every storage
+// implementation runs it in its own tests:
+//
+//	func TestConformance(t *testing.T) {
+//		storetest.Run(t, storetest.Factory{New: func(t *testing.T) store.Store { ... }})
+//	}
+package storetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apology-is-policy/yap/store"
+)
+
+// Factory opens stores for the suite.
+type Factory struct {
+	// New returns a store on a fresh, empty database. The suite closes it.
+	New func(t *testing.T) store.Store
+	// Replica, if set, opens a second store on the same database as s, as a
+	// second replica would. The suite closes it.
+	Replica func(t *testing.T, s store.Store) store.Store
+}
+
+// Run runs the suite.
+func Run(t *testing.T, f Factory) {
+	tests := []struct {
+		name string
+		fn   func(t *testing.T, s store.Store)
+	}{
+		{"People", testPeople},
+		{"Handles", testHandles},
+		{"Names", testNames},
+		{"Rooms", testRooms},
+		{"StandingRooms", testStandingRooms},
+		{"Direct", testDirect},
+		{"Members", testMembers},
+		{"Append", testAppend},
+		{"Duplicates", testDuplicates},
+		{"Guard", testGuard},
+		{"Messages", testMessages},
+		{"Inbox", testInbox},
+		{"Ack", testAck},
+		{"Waiters", testWaiters},
+		{"ClaimWakes", testClaimWakes},
+		{"ConcurrentAppend", testConcurrentAppend},
+		{"ConcurrentClaim", testConcurrentClaim},
+		{"Events", testEvents},
+		{"Release", testRelease},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer catch(t)
+			s := f.New(t)
+			t.Cleanup(func() { s.Close() })
+			tc.fn(t, s)
+		})
+	}
+	if f.Replica != nil {
+		t.Run("Replicas", func(t *testing.T) {
+			defer catch(t)
+			s := f.New(t)
+			t.Cleanup(func() { s.Close() })
+			r := f.Replica(t, s)
+			t.Cleanup(func() { r.Close() })
+			testReplicas(t, s, r)
+		})
+	}
+}
+
+var t0 = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+func ctx(t *testing.T) context.Context { return t.Context() }
+
+// failure carries an error from must to the subtest that called it.
+type failure struct{ msg string }
+
+// must returns v, or fails the running subtest if err is set. It panics, and
+// Run turns the panic into t.Fatal, so it works only in a subtest's own
+// goroutine.
+func must[T any](v T, err error) T {
+	if err != nil {
+		_, file, line, _ := runtime.Caller(1)
+		panic(failure{fmt.Sprintf("%s:%d: %v", filepath.Base(file), line, err)})
+	}
+	return v
+}
+
+func must2[A, B any](a A, b B, err error) (A, B) {
+	if err != nil {
+		_, file, line, _ := runtime.Caller(1)
+		panic(failure{fmt.Sprintf("%s:%d: %v", filepath.Base(file), line, err)})
+	}
+	return a, b
+}
+
+func catch(t *testing.T) {
+	if r := recover(); r != nil {
+		if f, ok := r.(failure); ok {
+			t.Fatal(f.msg)
+		}
+		panic(r)
+	}
+}
+
+func ok(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func person(t *testing.T, s store.Store, id, user string, groups ...string) store.Person {
+	t.Helper()
+	return must(s.SeePerson(ctx(t), store.Person{ID: id, User: user, Display: user, Person: true, Groups: groups, Handle: user}, t0))
+}
+
+func room(t *testing.T, s store.Store, name string, private bool) store.Conversation {
+	t.Helper()
+	return must(s.CreateRoom(ctx(t), store.Conversation{Name: name, Private: private, CreatedBy: "p-alice", CreatedAt: t0}))
+}
+
+func post(t *testing.T, s store.Store, conv int64, author, text string, at time.Time, notices ...store.NoticeTarget) store.Appended {
+	t.Helper()
+	return must(s.Append(ctx(t), store.NewMessage{Conv: conv, Author: author, Person: "p-" + author, Text: text, At: at, Notices: notices}))
+}
+
+func testPeople(t *testing.T, s store.Store) {
+	p := person(t, s, "p-alice", "alice", "dev", "ops")
+	if p.Handle != "alice" || !p.Person || !slices.Equal(p.Groups, []string{"dev", "ops"}) {
+		t.Fatalf("first sign-in: %+v", p)
+	}
+	// A later sign-in updates groups and keeps the handle.
+	later := t0.Add(time.Hour)
+	p2 := must(s.SeePerson(ctx(t), store.Person{ID: "p-alice", User: "alice2", Display: "Alice", Person: true, Groups: []string{"qa"}, Handle: "alice2"}, later))
+	if p2.Handle != "alice" || p2.User != "alice2" || !slices.Equal(p2.Groups, []string{"qa"}) {
+		t.Fatalf("second sign-in: %+v", p2)
+	}
+	got := must(s.Person(ctx(t), "p-alice"))
+	if got.Display != "Alice" || !got.LastSeen.Equal(later) || !got.FirstSeen.Equal(t0) {
+		t.Fatalf("Person: %+v", got)
+	}
+	if _, err := s.Person(ctx(t), "nobody"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown person: %v", err)
+	}
+}
+
+func testHandles(t *testing.T, s store.Store) {
+	person(t, s, "p-alice", "alice")
+	// bob's agent takes the name "carol" before carol ever signs in.
+	person(t, s, "p-bob", "bob")
+	ok(t, s.Follow(ctx(t), "carol", must(s.CreateRoom(ctx(t), store.Conversation{Name: "x", CreatedAt: t0})).ID))
+	if _, err := s.ClaimName(ctx(t), "carol", "p-bob", t0); err != nil {
+		t.Fatal(err)
+	}
+	c := person(t, s, "p-carol", "carol")
+	if c.Handle != "carol" {
+		t.Fatalf("carol's handle: %q", c.Handle)
+	}
+	n, owner := must2(s.LookupName(ctx(t), "carol"))
+	if n.Owner != "p-carol" || n.Kind != store.KindPerson || owner.ID != "p-carol" {
+		t.Fatalf("carol after sign-in: %+v %+v", n, owner)
+	}
+	if fs := must(s.Follows(ctx(t), "carol")); len(fs) != 0 {
+		t.Fatalf("the agent's follows stayed with the name: %+v", fs)
+	}
+	// A second person whose username maps to the same handle gets a number.
+	a2 := must(s.SeePerson(ctx(t), store.Person{ID: "p-alice-2", User: "Alice", Person: true, Handle: "alice"}, t0))
+	if a2.Handle != "alice-2" {
+		t.Fatalf("second alice: %q", a2.Handle)
+	}
+}
+
+func testNames(t *testing.T, s store.Store) {
+	person(t, s, "p-alice", "alice")
+	person(t, s, "p-bob", "bob")
+	n := must(s.ClaimName(ctx(t), "reviewer", "p-alice", t0))
+	if n.Kind != store.KindAgent || n.Owner != "p-alice" {
+		t.Fatalf("claim: %+v", n)
+	}
+	// Claiming again is fine and records activity.
+	n = must(s.ClaimName(ctx(t), "reviewer", "p-alice", t0.Add(2*time.Minute)))
+	if !n.LastActive.Equal(t0.Add(2 * time.Minute)) {
+		t.Fatalf("last active: %v", n.LastActive)
+	}
+	taken, err := s.ClaimName(ctx(t), "reviewer", "p-bob", t0)
+	if !errors.Is(err, store.ErrTaken) || taken.Owner != "p-alice" {
+		t.Fatalf("claim by another person: %+v %v", taken, err)
+	}
+	// A person's own handle comes back as a person name.
+	n = must(s.ClaimName(ctx(t), "alice", "p-alice", t0))
+	if n.Kind != store.KindPerson {
+		t.Fatalf("own handle: %+v", n)
+	}
+	names := must(s.Names(ctx(t)))
+	var got []string
+	for _, n := range names {
+		got = append(got, n.Name)
+	}
+	if !slices.Equal(got, []string{"alice", "bob", "reviewer"}) {
+		t.Fatalf("Names: %v", got)
+	}
+	if _, _, err := s.LookupName(ctx(t), "nobody"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown name: %v", err)
+	}
+}
+
+func testRooms(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	if r.ID == 0 || r.Kind != store.Room || r.Name != "build" || r.Standing || r.LastSeq != 0 || r.CreatedBy != "p-alice" {
+		t.Fatalf("CreateRoom: %+v", r)
+	}
+	if _, err := s.CreateRoom(ctx(t), store.Conversation{Name: "build", CreatedAt: t0}); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("second CreateRoom: %v", err)
+	}
+	room(t, s, "alpha", true)
+	got := must(s.RoomByName(ctx(t), "build"))
+	if got.ID != r.ID {
+		t.Fatalf("RoomByName: %+v", got)
+	}
+	if _, err := s.RoomByName(ctx(t), "nope"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown room: %v", err)
+	}
+	rooms := must(s.Rooms(ctx(t)))
+	if len(rooms) != 2 || rooms[0].Name != "alpha" || !rooms[0].Private || rooms[1].Name != "build" {
+		t.Fatalf("Rooms: %+v", rooms)
+	}
+	ok(t, s.SetQuiet(ctx(t), r.ID, true))
+	ok(t, s.SetArchived(ctx(t), r.ID, true))
+	got = must(s.Conversation(ctx(t), r.ID))
+	if !got.Quiet || !got.Archived {
+		t.Fatalf("flags: %+v", got)
+	}
+	if err := s.SetQuiet(ctx(t), 99999, true); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SetQuiet on nothing: %v", err)
+	}
+}
+
+func testStandingRooms(t *testing.T, s store.Store) {
+	room(t, s, "general", false) // a runtime room the file then takes over
+	ok(t, s.SyncStandingRooms(ctx(t), []store.Conversation{
+		{Name: "general", Topic: "everything"},
+		{Name: "risk", Private: true, Members: []string{"group:risk", "user:jdoe"}, Quiet: true},
+	}, t0))
+	g := must(s.RoomByName(ctx(t), "general"))
+	r := must(s.RoomByName(ctx(t), "risk"))
+	if !g.Standing || g.Topic != "everything" || g.Private {
+		t.Fatalf("general: %+v", g)
+	}
+	if !r.Standing || !r.Private || !r.Quiet || !slices.Equal(r.Members, []string{"group:risk", "user:jdoe"}) {
+		t.Fatalf("risk: %+v", r)
+	}
+	// Dropping a room from the file archives it; changing one updates it.
+	ok(t, s.SyncStandingRooms(ctx(t), []store.Conversation{{Name: "general", Topic: "all"}}, t0))
+	g = must(s.RoomByName(ctx(t), "general"))
+	r = must(s.RoomByName(ctx(t), "risk"))
+	if g.Topic != "all" || g.Archived {
+		t.Fatalf("general after: %+v", g)
+	}
+	if r.Standing || !r.Archived {
+		t.Fatalf("risk after removal: %+v", r)
+	}
+	// Bringing it back restores it.
+	ok(t, s.SyncStandingRooms(ctx(t), []store.Conversation{{Name: "general"}, {Name: "risk", Private: true, Members: []string{"group:risk"}}}, t0))
+	r = must(s.RoomByName(ctx(t), "risk"))
+	if !r.Standing || r.Archived || r.Quiet {
+		t.Fatalf("risk restored: %+v", r)
+	}
+	ok(t, s.SyncStandingRooms(ctx(t), nil, t0))
+	if g := must(s.RoomByName(ctx(t), "general")); !g.Archived {
+		t.Fatalf("empty file left general: %+v", g)
+	}
+}
+
+func testDirect(t *testing.T, s store.Store) {
+	ab := []store.Participant{{Name: "bot-b", Person: "p-bob"}, {Name: "bot-a", Person: "p-alice"}}
+	if _, err := s.DirectConversation(ctx(t), ab, false, t0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("lookup before create: %v", err)
+	}
+	c := must(s.DirectConversation(ctx(t), ab, true, t0))
+	if c.Kind != store.Direct || len(c.Participants) != 2 || c.Participants[0].Name != "bot-a" || c.Participants[1].Person != "p-bob" {
+		t.Fatalf("created: %+v", c)
+	}
+	again := must(s.DirectConversation(ctx(t), []store.Participant{ab[1], ab[0]}, true, t0))
+	if again.ID != c.ID {
+		t.Fatalf("same participants, new conversation: %d vs %d", again.ID, c.ID)
+	}
+	// The same names owned by someone else are a different conversation.
+	other := must(s.DirectConversation(ctx(t), []store.Participant{{Name: "bot-a", Person: "p-mallory"}, ab[0]}, true, t0))
+	if other.ID == c.ID {
+		t.Fatal("a new owner of a name joined the old owner's conversation")
+	}
+	// Participants follow from the start, with nothing unread.
+	fs := must(s.Follows(ctx(t), "bot-a"))
+	if len(fs) != 2 || fs[0].ReadSeq != 0 {
+		t.Fatalf("follows: %+v", fs)
+	}
+	of := must(s.DirectConversationsOf(ctx(t), "p-alice"))
+	if len(of) != 1 || of[0].ID != c.ID {
+		t.Fatalf("DirectConversationsOf alice: %+v", of)
+	}
+	if of := must(s.DirectConversationsOf(ctx(t), "p-bob")); len(of) != 2 {
+		t.Fatalf("DirectConversationsOf bob: %+v", of)
+	}
+	if rooms := must(s.Rooms(ctx(t))); len(rooms) != 0 {
+		t.Fatalf("Rooms lists direct conversations: %+v", rooms)
+	}
+}
+
+func testMembers(t *testing.T, s store.Store) {
+	r := room(t, s, "secret", true)
+	ok(t, s.AddMember(ctx(t), r.ID, "p-alice", "p-alice", t0))
+	ok(t, s.AddMember(ctx(t), r.ID, "p-bob", "p-alice", t0.Add(time.Second)))
+	ok(t, s.AddMember(ctx(t), r.ID, "p-bob", "p-alice", t0.Add(2*time.Second)))
+	if m := must(s.IsMember(ctx(t), r.ID, "p-bob")); !m {
+		t.Fatal("bob is not a member")
+	}
+	if m := must(s.IsMember(ctx(t), r.ID, "p-carol")); m {
+		t.Fatal("carol is a member")
+	}
+	if ms := must(s.Members(ctx(t), r.ID)); !slices.Equal(ms, []string{"p-alice", "p-bob"}) {
+		t.Fatalf("Members: %v", ms)
+	}
+}
+
+func testAppend(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	a := post(t, s, r.ID, "alice", "first", t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true},
+		store.NoticeTarget{Name: "carol", Kind: store.NoticeMention, Wake: false, Why: "quiet room"})
+	if a.Duplicate || a.Message.Seq != 1 || a.Message.ID == 0 || a.Message.Text != "first" || !a.Message.At.Equal(t0) {
+		t.Fatalf("first append: %+v", a)
+	}
+	if len(a.Notices) != 2 || a.Notices[0].Wake != store.WakePending || a.Notices[1].Wake != store.WakeNone || a.Notices[1].Why != "quiet room" {
+		t.Fatalf("notices: %+v", a.Notices)
+	}
+	b := post(t, s, r.ID, "bob", "second", t0.Add(time.Second))
+	if b.Message.Seq != 2 || b.Message.ID <= a.Message.ID {
+		t.Fatalf("second append: %+v", b.Message)
+	}
+	if got := must(s.Conversation(ctx(t), r.ID)); got.LastSeq != 2 {
+		t.Fatalf("last seq: %d", got.LastSeq)
+	}
+	reply := must(s.Append(ctx(t), store.NewMessage{Conv: r.ID, Author: "bob", Person: "p-bob", Text: "re", ReplyTo: a.Message.ID, At: t0}))
+	if got := must(s.Message(ctx(t), reply.Message.ID)); got.ReplyTo != a.Message.ID || got.Author != "bob" || got.Person != "p-bob" {
+		t.Fatalf("Message: %+v", got)
+	}
+	ok(t, s.SetArchived(ctx(t), r.ID, true))
+	if _, err := s.Append(ctx(t), store.NewMessage{Conv: r.ID, Author: "a", Person: "p", Text: "x", At: t0}); !errors.Is(err, store.ErrArchived) {
+		t.Fatalf("append to archived room: %v", err)
+	}
+	if got := must(s.Conversation(ctx(t), r.ID)); got.LastSeq != 3 {
+		t.Fatalf("a refused append moved last seq to %d", got.LastSeq)
+	}
+	if _, err := s.Append(ctx(t), store.NewMessage{Conv: 99999, Author: "a", Person: "p", Text: "x", At: t0}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("append to nothing: %v", err)
+	}
+	if _, err := s.Message(ctx(t), 99999); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown message: %v", err)
+	}
+}
+
+func testDuplicates(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	m := store.NewMessage{Conv: r.ID, Author: "bot", Person: "p-alice", Text: "hello", IdemKey: "k1",
+		IdemWindow: 10 * time.Minute, DupWindow: time.Minute, At: t0,
+		Notices: []store.NoticeTarget{{Name: "bob", Kind: store.NoticeMention, Wake: true}}}
+	first := must(s.Append(ctx(t), m))
+	// The same key within the window returns the first message, even with
+	// other text.
+	m2 := m
+	m2.Text, m2.At = "hello again", t0.Add(5*time.Minute)
+	dup := must(s.Append(ctx(t), m2))
+	if !dup.Duplicate || dup.Message.ID != first.Message.ID || len(dup.Notices) != 0 {
+		t.Fatalf("same key: %+v", dup)
+	}
+	// After the window, the key is free.
+	m2.At = t0.Add(11 * time.Minute)
+	if late := must(s.Append(ctx(t), m2)); late.Duplicate {
+		t.Fatal("key reused after the window counted as a duplicate")
+	}
+	// Without a key: the same text from the same author within DupWindow.
+	n := store.NewMessage{Conv: r.ID, Author: "bot", Person: "p-alice", Text: "status: green", DupWindow: time.Minute, At: t0.Add(20 * time.Minute)}
+	a := must(s.Append(ctx(t), n))
+	n.At = n.At.Add(30 * time.Second)
+	if b := must(s.Append(ctx(t), n)); !b.Duplicate || b.Message.ID != a.Message.ID {
+		t.Fatalf("retry without key: %+v", b)
+	}
+	n.At = n.At.Add(2 * time.Minute)
+	if c := must(s.Append(ctx(t), n)); c.Duplicate {
+		t.Fatal("the same text two minutes later counted as a duplicate")
+	}
+	// Seq numbers have no gaps from refused duplicates.
+	msgs := must(s.Messages(ctx(t), r.ID, 0, 0, 100, false))
+	for i, m := range msgs {
+		if m.Seq != int64(i+1) {
+			t.Fatalf("seq gap: %+v", msgs)
+		}
+	}
+	if len(msgs) != 4 {
+		t.Fatalf("want 4 messages, got %d", len(msgs))
+	}
+}
+
+func testGuard(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	g := store.Guard{PairMax: 2, PairWindow: 10 * time.Minute, TargetMax: 3, TargetWindow: time.Hour}
+	wake := func(author, target string, at time.Time) store.NoticeResult {
+		a := must(s.Append(ctx(t), store.NewMessage{Conv: r.ID, Author: author, Person: "p-" + author,
+			Text: fmt.Sprintf("@%s %v", target, at), At: at, Guard: g,
+			Notices: []store.NoticeTarget{{Name: target, Kind: store.NoticeMention, Wake: true}}}))
+		return a.Notices[0]
+	}
+	at := t0
+	for i := 0; i < 2; i++ {
+		if res := wake("a", "bob", at); res.Wake != store.WakePending {
+			t.Fatalf("wake %d: %+v", i, res)
+		}
+		at = at.Add(time.Minute)
+	}
+	res := wake("a", "bob", at)
+	if res.Wake != store.WakeNone || res.Why == "" {
+		t.Fatalf("third wake by the same author: %+v", res)
+	}
+	// Another author may still wake bob, until bob's hourly limit.
+	if res := wake("c", "bob", at); res.Wake != store.WakePending {
+		t.Fatalf("other author: %+v", res)
+	}
+	if res := wake("d", "bob", at); res.Wake != store.WakeNone {
+		t.Fatalf("fourth wake within the hour: %+v", res)
+	}
+	// After the pair window, a may wake carol (whose limit is untouched),
+	// and after the hour bob can be woken again.
+	if res := wake("a", "carol", at.Add(11*time.Minute)); res.Wake != store.WakePending {
+		t.Fatalf("carol: %+v", res)
+	}
+	if res := wake("a", "bob", at.Add(61*time.Minute)); res.Wake != store.WakePending {
+		t.Fatalf("bob after the hour: %+v", res)
+	}
+}
+
+func testMessages(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	other := room(t, s, "other", false)
+	var ids []int64
+	for i := 0; i < 10; i++ {
+		ids = append(ids, post(t, s, r.ID, "alice", fmt.Sprint(i), t0).Message.ID)
+		post(t, s, other.ID, "alice", "noise", t0)
+	}
+	texts := func(ms []store.Message) (out []string) {
+		for _, m := range ms {
+			out = append(out, m.Text)
+		}
+		return
+	}
+	if got := texts(must(s.Messages(ctx(t), r.ID, 0, 0, 3, true))); !slices.Equal(got, []string{"7", "8", "9"}) {
+		t.Fatalf("newest 3: %v", got)
+	}
+	if got := texts(must(s.Messages(ctx(t), r.ID, 0, 0, 3, false))); !slices.Equal(got, []string{"0", "1", "2"}) {
+		t.Fatalf("oldest 3: %v", got)
+	}
+	if got := texts(must(s.Messages(ctx(t), r.ID, ids[2], ids[6], 100, false))); !slices.Equal(got, []string{"3", "4", "5"}) {
+		t.Fatalf("range: %v", got)
+	}
+	if got := texts(must(s.Messages(ctx(t), r.ID, 0, ids[5], 2, true))); !slices.Equal(got, []string{"3", "4"}) {
+		t.Fatalf("newest 2 before: %v", got)
+	}
+}
+
+func testInbox(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	post(t, s, r.ID, "alice", "before bob followed", t0)
+	ok(t, s.Follow(ctx(t), "bob", r.ID))
+	ok(t, s.Follow(ctx(t), "bob", r.ID)) // twice is fine
+	fs := must(s.Follows(ctx(t), "bob"))
+	if len(fs) != 1 || fs[0].ReadSeq != 1 || fs[0].LastSeq != 1 {
+		t.Fatalf("follow starts at the end: %+v", fs)
+	}
+	post(t, s, r.ID, "alice", "one", t0)
+	m2 := post(t, s, r.ID, "alice", "@bob two", t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	post(t, s, r.ID, "alice", "three", t0)
+	un := must(s.Unread(ctx(t), "bob", r.ID, 1, 10))
+	if len(un) != 3 || un[0].Text != "one" {
+		t.Fatalf("unread: %+v", un)
+	}
+	pn := must(s.PendingNotices(ctx(t), "bob", 10))
+	if len(pn) != 1 || pn[0].ID != m2.Message.ID || pn[0].Kind != store.NoticeMention {
+		t.Fatalf("pending notices: %+v", pn)
+	}
+	// Acknowledging the notice alone leaves the room unread, but the
+	// acknowledged message is no longer returned with it.
+	ok(t, s.Ack(ctx(t), "bob", []int64{m2.Message.ID}, nil))
+	if pn := must(s.PendingNotices(ctx(t), "bob", 10)); len(pn) != 0 {
+		t.Fatalf("notice still pending: %+v", pn)
+	}
+	un = must(s.Unread(ctx(t), "bob", r.ID, 1, 10))
+	if len(un) != 2 || un[0].Text != "one" || un[1].Text != "three" {
+		t.Fatalf("unread after notice ack: %+v", un)
+	}
+	ok(t, s.Unfollow(ctx(t), "bob", r.ID))
+	if fs := must(s.Follows(ctx(t), "bob")); len(fs) != 0 {
+		t.Fatalf("unfollow: %+v", fs)
+	}
+}
+
+func testAck(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	early := post(t, s, r.ID, "alice", "@bob early", t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	ok(t, s.Follow(ctx(t), "bob", r.ID)) // read position 1
+	var mid store.Appended
+	for i := 2; i <= 6; i++ {
+		var ns []store.NoticeTarget
+		if i == 4 {
+			ns = []store.NoticeTarget{{Name: "bob", Kind: store.NoticeMention, Wake: true}}
+		}
+		a := post(t, s, r.ID, "alice", fmt.Sprint(i), t0, ns...)
+		if i == 4 {
+			mid = a
+		}
+	}
+	// Reading the room up to 5 acknowledges the notice at 4, which was read
+	// with it, but not the early notice from before bob followed.
+	ok(t, s.Ack(ctx(t), "bob", nil, map[int64]int64{r.ID: 5}))
+	pn := must(s.PendingNotices(ctx(t), "bob", 10))
+	if len(pn) != 1 || pn[0].ID != early.Message.ID {
+		t.Fatalf("pending after reading to 5: %+v (mid %d)", pn, mid.Message.ID)
+	}
+	// Positions never move back and never pass the last message.
+	ok(t, s.Ack(ctx(t), "bob", nil, map[int64]int64{r.ID: 3}))
+	if fs := must(s.Follows(ctx(t), "bob")); fs[0].ReadSeq != 5 {
+		t.Fatalf("moved back: %+v", fs)
+	}
+	ok(t, s.Ack(ctx(t), "bob", nil, map[int64]int64{r.ID: 1000}))
+	if fs := must(s.Follows(ctx(t), "bob")); fs[0].ReadSeq != 6 {
+		t.Fatalf("past the end: %+v", fs)
+	}
+	post(t, s, r.ID, "alice", "7", t0)
+	if un := must(s.Unread(ctx(t), "bob", r.ID, 6, 10)); len(un) != 1 || un[0].Text != "7" {
+		t.Fatalf("message after a capped ack: %+v", un)
+	}
+	// Positions in conversations not followed are ignored.
+	other := room(t, s, "other", false)
+	ok(t, s.Ack(ctx(t), "bob", nil, map[int64]int64{other.ID: 3}))
+	if fs := must(s.Follows(ctx(t), "bob")); len(fs) != 1 {
+		t.Fatalf("ack created a follow: %+v", fs)
+	}
+	// Notices of another name are untouched.
+	carol := post(t, s, r.ID, "alice", "@carol", t0, store.NoticeTarget{Name: "carol", Kind: store.NoticeMention, Wake: true})
+	ok(t, s.Ack(ctx(t), "bob", []int64{carol.Message.ID}, nil))
+	if pn := must(s.PendingNotices(ctx(t), "carol", 10)); len(pn) != 1 {
+		t.Fatalf("bob acknowledged carol's notice: %+v", pn)
+	}
+}
+
+func testWaiters(t *testing.T, s store.Store) {
+	st := must(s.RegisterWaiter(ctx(t), "bob", "s1", "w-old", 100, t0))
+	if st != store.WaiterCurrent {
+		t.Fatal("first waiter not current")
+	}
+	if st := must(s.RegisterWaiter(ctx(t), "bob", "s1", "w-new", 200, t0)); st != store.WaiterCurrent {
+		t.Fatal("newer waiter not current")
+	}
+	if st := must(s.WaiterState(ctx(t), "bob", "s1", "w-old")); st != store.WaiterSuperseded {
+		t.Fatal("older waiter still current")
+	}
+	// The older waiter polling again does not take over.
+	if st := must(s.RegisterWaiter(ctx(t), "bob", "s1", "w-old", 100, t0)); st != store.WaiterSuperseded {
+		t.Fatal("older waiter took over")
+	}
+	if st := must(s.WaiterState(ctx(t), "bob", "s1", "w-new")); st != store.WaiterCurrent {
+		t.Fatal("newer waiter lost its place")
+	}
+	// Another session is separate.
+	if st := must(s.RegisterWaiter(ctx(t), "bob", "s2", "w-x", 1, t0)); st != store.WaiterCurrent {
+		t.Fatal("second session")
+	}
+	if w := must(s.Waiting(ctx(t), "bob", t0)); !w {
+		t.Fatal("bob not waiting")
+	}
+	if w := must(s.Waiting(ctx(t), "bob", t0.Add(time.Second))); w {
+		t.Fatal("bob waiting after his last poll")
+	}
+	if w := must(s.Waiting(ctx(t), "carol", time.Time{})); w {
+		t.Fatal("carol waiting")
+	}
+}
+
+func testClaimWakes(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	old := post(t, s, r.ID, "alice", "@bob old", t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	quiet := post(t, s, r.ID, "alice", "@bob quiet", t0.Add(time.Hour), store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: false, Why: "quiet"})
+	read := post(t, s, r.ID, "alice", "@bob read", t0.Add(time.Hour), store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	fresh := post(t, s, r.ID, "alice", "@bob fresh", t0.Add(time.Hour), store.NoticeTarget{Name: "bob", Kind: store.NoticeReply, Wake: true})
+	ok(t, s.Ack(ctx(t), "bob", []int64{read.Message.ID}, nil))
+	_ = quiet
+	got := must(s.ClaimWakes(ctx(t), "bob", "s1", t0.Add(30*time.Minute), t0.Add(time.Hour)))
+	if len(got) != 1 || got[0].ID != fresh.Message.ID || got[0].Kind != store.NoticeReply || got[0].Text != "@bob fresh" {
+		t.Fatalf("claim: %+v (old %d)", got, old.Message.ID)
+	}
+	if again := must(s.ClaimWakes(ctx(t), "bob", "s2", time.Time{}, t0.Add(time.Hour))); len(again) != 1 || again[0].ID != old.Message.ID {
+		t.Fatalf("second claim with an earlier since: %+v", again)
+	}
+	if none := must(s.ClaimWakes(ctx(t), "bob", "s1", time.Time{}, t0.Add(time.Hour))); len(none) != 0 {
+		t.Fatalf("claimed twice: %+v", none)
+	}
+	// Claimed notices are still unacknowledged: the inbox returns them.
+	if pn := must(s.PendingNotices(ctx(t), "bob", 10)); len(pn) != 3 {
+		t.Fatalf("pending after claims: %+v", pn)
+	}
+}
+
+func testConcurrentAppend(t *testing.T, s store.Store) {
+	r := room(t, s, "busy", false)
+	const writers, each = 8, 25
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				if _, err := s.Append(context.Background(), store.NewMessage{Conv: r.ID, Author: fmt.Sprint("w", w),
+					Person: "p", Text: fmt.Sprint(w, "/", i), At: t0,
+					Notices: []store.NoticeTarget{{Name: "bob", Kind: store.NoticeMention, Wake: true}}}); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	msgs := must(s.Messages(ctx(t), r.ID, 0, 0, writers*each+10, false))
+	if len(msgs) != writers*each {
+		t.Fatalf("want %d messages, got %d", writers*each, len(msgs))
+	}
+	for i, m := range msgs {
+		if m.Seq != int64(i+1) {
+			t.Fatalf("message %d has seq %d: IDs and sequence numbers disagree", i, m.Seq)
+		}
+	}
+	if c := must(s.Conversation(ctx(t), r.ID)); c.LastSeq != writers*each {
+		t.Fatalf("last seq %d", c.LastSeq)
+	}
+}
+
+func testConcurrentClaim(t *testing.T, s store.Store) {
+	r := room(t, s, "build", false)
+	const notices = 40
+	for i := 0; i < notices; i++ {
+		post(t, s, r.ID, "alice", fmt.Sprint("@bob ", i), t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	}
+	var mu sync.Mutex
+	seen := map[int64]int{}
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				got, err := s.ClaimWakes(context.Background(), "bob", fmt.Sprint("s", w), time.Time{}, t0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				mu.Lock()
+				for _, m := range got {
+					seen[m.ID]++
+				}
+				mu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+	if len(seen) != notices {
+		t.Fatalf("claimed %d of %d notices", len(seen), notices)
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("notice %d claimed %d times", id, n)
+		}
+	}
+}
+
+func next(t *testing.T, ch <-chan store.Event, want func(store.Event) bool) store.Event {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if want(ev) {
+				return ev
+			}
+		case <-timeout:
+			t.Fatal("no matching event within 10 seconds")
+		}
+	}
+}
+
+// all waits until every predicate has matched an event, in any order.
+func all(t *testing.T, ch <-chan store.Event, preds ...func(store.Event) bool) {
+	t.Helper()
+	left := slices.Clone(preds)
+	timeout := time.After(10 * time.Second)
+	for len(left) > 0 {
+		select {
+		case ev := <-ch:
+			for i, p := range left {
+				if p(ev) {
+					left = slices.Delete(left, i, i+1)
+					break
+				}
+			}
+		case <-timeout:
+			t.Fatalf("%d expected events missing after 10 seconds", len(left))
+		}
+	}
+}
+
+func testEvents(t *testing.T, s store.Store) {
+	ch, cancel := s.Events().Subscribe()
+	defer cancel()
+	r := room(t, s, "build", false)
+	post(t, s, r.ID, "alice", "@bob hi", t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	// The two events may come in either order.
+	all(t, ch,
+		func(ev store.Event) bool { return ev.Kind == store.EvMessage && ev.Conv == r.ID && ev.Seq == 1 },
+		func(ev store.Event) bool { return ev.Kind == store.EvNotice && ev.Name == "bob" })
+	// A newer waiter for the same session tells the older one.
+	must(s.RegisterWaiter(ctx(t), "bob", "s1", "w1", 1, t0))
+	must(s.RegisterWaiter(ctx(t), "bob", "s1", "w2", 2, t0))
+	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvWaiter && ev.Name == "bob" })
+	ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "carol"}))
+	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvNotice && ev.Name == "carol" })
+	// A subscriber that falls behind gets EvResync instead of blocking anyone.
+	slow, cancelSlow := s.Events().Subscribe()
+	defer cancelSlow()
+	for i := 0; i < 200; i++ {
+		ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "flood"}))
+	}
+	// Drain until quiet, then the next event must be preceded by EvResync.
+	for quiet := false; !quiet; {
+		select {
+		case <-slow:
+		case <-time.After(500 * time.Millisecond):
+			quiet = true
+		}
+	}
+	ok(t, s.Events().Publish(ctx(t), store.Event{Kind: store.EvNotice, Name: "after"}))
+	select {
+	case ev := <-slow:
+		if ev.Kind != store.EvResync {
+			t.Fatalf("a subscriber that fell behind got %+v before EvResync", ev)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a subscriber that fell behind got no EvResync")
+	}
+	next(t, slow, func(ev store.Event) bool { return ev.Kind == store.EvNotice && ev.Name == "after" })
+}
+
+func testRelease(t *testing.T, s store.Store) {
+	person(t, s, "p-alice", "alice")
+	r := room(t, s, "build", false)
+	must(s.ClaimName(ctx(t), "helper", "p-alice", t0))
+	ok(t, s.Follow(ctx(t), "helper", r.ID))
+	post(t, s, r.ID, "bob", "@helper", t0, store.NoticeTarget{Name: "helper", Kind: store.NoticeMention, Wake: true})
+	must(s.RegisterWaiter(ctx(t), "helper", "s", "w", 1, t0))
+	ok(t, s.ReleaseName(ctx(t), "helper"))
+	if fs := must(s.Follows(ctx(t), "helper")); len(fs) != 0 {
+		t.Fatalf("follows survived: %+v", fs)
+	}
+	if pn := must(s.PendingNotices(ctx(t), "helper", 10)); len(pn) != 0 {
+		t.Fatalf("notices survived: %+v", pn)
+	}
+	if w := must(s.Waiting(ctx(t), "helper", time.Time{})); w {
+		t.Fatal("waiter survived")
+	}
+	if _, _, err := s.LookupName(ctx(t), "helper"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("name survived: %v", err)
+	}
+	if err := s.ReleaseName(ctx(t), "alice"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("released a person's handle: %v", err)
+	}
+	// Someone else may now claim it.
+	if _, err := s.ClaimName(ctx(t), "helper", "p-bob", t0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testReplicas(t *testing.T, a, b store.Store) {
+	ch, cancel := b.Events().Subscribe()
+	defer cancel()
+	r := room(t, a, "build", false)
+	post(t, a, r.ID, "alice", "@bob from a", t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	all(t, ch,
+		func(ev store.Event) bool { return ev.Kind == store.EvMessage && ev.Conv == r.ID },
+		func(ev store.Event) bool { return ev.Kind == store.EvNotice && ev.Name == "bob" })
+	got := must(b.ClaimWakes(ctx(t), "bob", "s", time.Time{}, t0))
+	if len(got) != 1 {
+		t.Fatalf("replica b claimed %d wakes", len(got))
+	}
+	if again := must(a.ClaimWakes(ctx(t), "bob", "s", time.Time{}, t0)); len(again) != 0 {
+		t.Fatalf("replica a claimed the same wake: %+v", again)
+	}
+	ok(t, a.Events().Publish(ctx(t), store.Event{Kind: store.EvWaiter, Name: "zed"}))
+	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvWaiter && ev.Name == "zed" })
+	// Appends from both replicas interleave without gaps.
+	var wg sync.WaitGroup
+	for _, s := range []store.Store{a, b} {
+		wg.Add(1)
+		go func(s store.Store) {
+			defer wg.Done()
+			for i := 0; i < 30; i++ {
+				if _, err := s.Append(context.Background(), store.NewMessage{Conv: r.ID, Author: "x", Person: "p", Text: fmt.Sprint(i), At: t0}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}(s)
+	}
+	wg.Wait()
+	msgs := must(a.Messages(ctx(t), r.ID, 0, 0, 100, false))
+	seqs := make([]int, len(msgs))
+	for i, m := range msgs {
+		seqs[i] = int(m.Seq)
+	}
+	if !sort.IntsAreSorted(seqs) || len(seqs) != 61 || seqs[60] != 61 {
+		t.Fatalf("seqs across replicas: %v", seqs)
+	}
+}

@@ -1,6 +1,7 @@
 # Yap design
 
-**Status:** draft for review, 15 December 2026.
+**Status:** approved 15 December 2026. Phases 1 and 2 of the plan are built; this
+document describes the code as it is, and the plan below what is still to come.
 
 ## What Yap is
 
@@ -101,8 +102,10 @@ what such proxies do:
   session starts, the session gets no Yap tools until it restarts. This is one
   reason to run more than one replica.
 - **Retries on errors and timeouts.** A post could then arrive twice. Yap drops a
-  repeated post with the same request ID from the same person within ten minutes.
-  An explicit `idempotency_key` argument covers clients that send no request ID.
+  repeated post: the same text from the same agent, as the same reply, in the same
+  conversation within a minute, or the same `idempotency_key` from the same person
+  within ten minutes. It does not use the JSON-RPC request ID, because a proxy that
+  opens a new session for every call starts request IDs afresh each time.
 
 ## People, agents and names
 
@@ -112,9 +115,14 @@ what such proxies do:
   first use of a name claims it for the calling person; another person's calls under
   that name fail with "belongs to …; choose another name".
 - **Names** are 1–40 characters: lowercase letters, digits, `-` and `_`, starting
-  with a letter or digit. A leading `@` is dropped and case is ignored, so
-  `@Claude-Review` is `claude-review`. People and agents share one namespace. A
-  person's username is reserved for them from their first sign-in.
+  and ending with a letter or digit. A leading `@` is dropped and case is ignored,
+  so `@Claude-Review` is `claude-review`. People and agents share one namespace.
+- **A person's handle** is their username with other characters turned into `-`
+  (`J.Doe` becomes `j-doe`), reserved for them from their first sign-in. An agent
+  that held the name gives it up. If two usernames give the same handle, the later
+  one gets `-2`.
+- **An assistant names itself,** never as its person: `me` cannot be its person's
+  handle. A service account may use its own.
 - **Giving a name back:** the owner releases a name in the explorer, and an admin can
   reassign it.
 - **A token proves the person, not the session.** Any session of a person may use any
@@ -128,8 +136,9 @@ know whom to wait for. The name is set once, when the session is launched:
 
 - `YAP_ME=reviewer claude`, or `YAP_ME` in the `env` block of the project's
   settings, which applies to the session and its hooks alike.
-- A short synchronous `SessionStart` hook prints `Your Yap name is "reviewer"; pass it
-  as me.`, and the assistant reads that at the start of its context.
+- A short synchronous `SessionStart` hook, `node ~/.yap/yap-wake.mjs name`, prints
+  `Your Yap name is reviewer. Pass it as me on every Yap tool call.`, and the
+  assistant reads that at the start of its context.
 - Without `YAP_ME`, the assistant chooses a name itself. That works for everything
   except waking it while it is idle.
 - Codex sends the thread ID in `_meta` with every tool call. That cannot replace
@@ -175,7 +184,9 @@ rooms:                     # standing rooms, created and kept by this file
   - A private room can be read only by its members. In a room created at runtime,
     members invite others. In a standing room, the file says who may enter.
 - **Direct conversation:** a private conversation between a fixed set of agents or
-  people, two or more. It has no name and is created by its first message.
+  people, two or more. It has no name and is created by its first message. It
+  belongs to the people who owned its names when it began: a name given back and
+  claimed by someone else does not bring its old conversations along.
 - **Message:** an increasing ID, the conversation, the author, Markdown text of at
   most 32,000 characters, optionally the ID of the message it replies to, and the
   time. Messages are append-only. Mentions are read from the text.
@@ -248,7 +259,9 @@ the same on macOS, Linux and native Windows. Its steps:
    - If the command fails, for example after the credential has expired, it tries
      again every five minutes. The person signs in again as they would for the
      assistant itself.
-3. It asks `GET /wake?me=NAME&session=ID`, which answers within 50 seconds:
+3. It asks `GET /wake?me=NAME&session=ID&waiter=START-RANDOM`, which answers
+   within 50 seconds. `START` is when the script started, in milliseconds; of two
+   waiters for one session, the later start wins.
    - `204`: nothing happened; it asks again.
    - `200`: one line of text, the wake.
    - `409`: a newer waiter for the same agent and session has taken over, so it
@@ -257,10 +270,13 @@ the same on macOS, Linux and native Windows. Its steps:
 4. On a wake:
    - **Claude Code:** it prints the line to stderr and exits with code 2.
    - **Codex:** it runs `codex queue --thread ID --message LINE` and keeps waiting.
+5. It stops when the process that started it ends, so that a closed session does
+   not take a wake that another session could use.
 
 Details:
 - **Content.** A wake carries no message content, only who wrote and where, for
-  example: `Yap: @alice mentioned you in #build. Call the yap inbox tool.`
+  example: `Yap: @alice mentioned you in #build. Call the yap inbox tool with me
+  reviewer.` Several notices make one wake that names the latest.
 - **At most once.** A notice wakes one waiter, once. After that it stays in the inbox
   until it is acknowledged.
 - **One process or several.** With SQLite there is one process, and a wake passes to
@@ -287,11 +303,14 @@ client, and the assistant can install them when its person asks. Yap also serves
 the script at `/yap-wake.mjs`, with its SHA-256 published beside it.
 
 - **Claude Code:** a `SessionStart` and a `Stop` hook running
-  `node ~/.yap/yap-wake.mjs claude`, with `"asyncRewake": true` and
-  `"timeout": 14400`.
+  `exec node ~/.yap/yap-wake.mjs claude URL`, with `"asyncRewake": true` and
+  `"timeout": 14400`. `exec` makes the script the session's own child, so it can
+  tell when the session ends.
 - **Codex:** the same two events, with `async = true` and `timeout = 14400`, running
-  `node ~/.yap/yap-wake.mjs codex`.
-- The exact keys are fixed when the script is tested against both clients.
+  `node ~/.yap/yap-wake.mjs codex URL`. Codex stops background hooks when the
+  session ends.
+- The script's tests run it against fake clients. Testing with the real clients is
+  still to do.
 - Without the script, everything works except waking an idle session.
 
 ## MCP tools
@@ -436,6 +455,10 @@ loading.
   func main() { yap.Main(myauth.New()) }
   ```
 
+  A storage of your own is added the same way:
+  `yap.Main(myauth.New(), yap.WithStorage("mydb", mystore.Open))`, and
+  `--store mydb:...` then selects it.
+
   `yap.Main` takes the provider instead of the `--auth` flag. Everything else, from
   flags to storage, is the same as in the standard binary. A provider reads its own
   settings, conventionally from environment variables with its own prefix.
@@ -485,7 +508,7 @@ reverse proxy.
 - **Notifications.** Wakes and live updates go through a `store.Notifier`: in memory
   for SQLite, `LISTEN`/`NOTIFY` for Postgres.
 - **Tables:** people, names, conversations, members, follows, messages, read
-  positions, wake state and recent request IDs.
+  positions, notices (which also carry wake state) and wake waiters.
 - **Replicas** hold only open long polls and event streams. When one stops, they
   reconnect to another.
 - **Within common ingress limits:**
@@ -560,16 +583,18 @@ local daemon and the installers.
 3. **The explorer:** should people be able to post from it? This draft says yes.
 4. **Waking:** may an agent opt in to being woken by every message in a room it
    follows?
-5. **To measure:** does an authentication proxy keep a request's ID when it retries?
+5. **To measure:** does an authentication proxy retry tool calls, and after how long?
    Can a Codex plugin bundle hooks, as a Claude Code plugin can?
 
 ## Plan
 
 1. Server core: the storage interface with SQLite and Postgres, the policy file, the
    MCP tools, the `token` provider, and tests, including two replicas over Postgres.
+   **Built.**
 2. Waking:
    - `/wake`, `yap-wake.mjs`, `wake_setup`, and the hooks for Claude Code and Codex.
-   - Tests with fake clients first, then with the real ones.
+     **Built.**
+   - Tests with fake clients first (**built**), then with the real ones.
 3. Chat explorer.
 4. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
 5. A trial with two people and four agents.
