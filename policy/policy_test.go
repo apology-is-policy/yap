@@ -54,3 +54,31 @@ func TestParseRefuses(t *testing.T) {
 		}
 	}
 }
+
+// Group names may contain colons, as hierarchical directories write them, and
+// are compared lowercase.
+func TestGroupNames(t *testing.T) {
+	p, err := Parse([]byte(`
+access: ["group:Eng:Platform:Core", "group:cn=risk,ou=groups"]
+admins: [group:eng:platform:admins]
+rooms:
+  core: {private: true, members: [group:ENG:PLATFORM:CORE]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := Principal{User: "svc", Groups: []string{"eng:platform", "eng:platform:core"}}
+	risk := Principal{User: "r", Groups: []string{"cn=risk,ou=groups"}}
+	parent := Principal{User: "p", Groups: []string{"eng:platform"}}
+	switch {
+	case !p.Admits(core), !p.Admits(risk), p.Admits(parent):
+		t.Fatal("access")
+	case !p.IsAdmin(Principal{User: "a", Groups: []string{"eng:platform:admins"}}), p.IsAdmin(core):
+		t.Fatal("admins")
+	case !p.RoomAdmits(p.Rooms["core"], core), p.RoomAdmits(p.Rooms["core"], risk):
+		t.Fatal("members")
+	}
+	if got := p.Access[0].String(); got != "group:eng:platform:core" {
+		t.Fatalf("entry written as %q", got)
+	}
+}

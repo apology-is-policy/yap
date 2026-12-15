@@ -72,6 +72,7 @@ func (s *Server) browser(h func(http.ResponseWriter, *http.Request, *viewer)) ht
 				ch.Challenge(w, r)
 				return
 			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="yap"`)
 			s.problem(w, http.StatusUnauthorized, "Sign in to see the chat. This Yap's identity provider offers no sign-in page, so the browser must reach Yap through something that signs it in.")
 			return
 		case err != nil:

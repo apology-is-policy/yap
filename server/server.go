@@ -39,6 +39,10 @@ type Config struct {
 	Now func() time.Time
 	// WakeHold is how long /wake holds a request; 50 seconds if zero.
 	WakeHold time.Duration
+	// WakeTokenCmd is the command the wake script runs to get a bearer
+	// token, such as the identity system's own sign-in tool. wake_setup
+	// passes it on. Without it, agents are asked to find one.
+	WakeTokenCmd string
 }
 
 // Server serves Yap.
@@ -214,14 +218,16 @@ func (s *Server) identify(r *http.Request) (*caller, error) {
 	if !id.Expires.IsZero() && !id.Expires.After(now) {
 		return nil, auth.ErrUnauthenticated
 	}
+	// Group names are compared lowercase and may contain any character but
+	// white space, such as "eng:platform". An identity may carry thousands.
 	groups := make([]string, 0, len(id.Groups))
 	for _, g := range id.Groups {
-		if g = strings.ToLower(strings.TrimSpace(g)); g != "" && !slices.Contains(groups, g) {
+		if g = strings.ToLower(strings.TrimSpace(g)); g != "" {
 			groups = append(groups, g)
 		}
 	}
 	slices.Sort(groups)
-	id.Groups = groups
+	id.Groups = slices.Compact(groups)
 	p, err := s.cfg.Store.SeePerson(r.Context(), store.Person{
 		ID: id.ID, User: id.User, Display: id.Name, Person: id.Person, Groups: id.Groups, Handle: name.Handle(id.User),
 	}, now)

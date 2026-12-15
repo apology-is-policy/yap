@@ -12,9 +12,12 @@
 //		"example.org/myauth"
 //	)
 //
-//	func main() { yap.Main(myauth.New()) }
+//	func main() { yap.MainFunc(myauth.New) }
 //
-// A storage of your own is added the same way, with [WithStorage].
+// [MainFunc] builds the provider when the server starts, after the flags are
+// read, and stops with the provider's error if it cannot be built. [Main] takes
+// a provider that exists already. A storage of your own is added with
+// [WithStorage].
 package yap
 
 import (
@@ -58,10 +61,26 @@ func WithStorage(scheme string, open OpenStore) Option {
 	return func(o *options) { o.stores[scheme] = open }
 }
 
-// Main runs the yap command and exits. With a nil provider, the --auth flag
-// chooses a built-in one.
+// NewProvider builds an identity provider, typically from its own environment
+// variables. An error stops the server with that error.
+type NewProvider func() (auth.Provider, error)
+
+// Main runs the yap command with the identity provider p and exits. With a nil
+// provider, the --auth flag chooses a built-in one.
 func Main(p auth.Provider, opts ...Option) {
-	os.Exit(Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, p, opts...))
+	var np NewProvider
+	if p != nil {
+		np = func() (auth.Provider, error) { return p, nil }
+	}
+	MainFunc(np, opts...)
+}
+
+// MainFunc runs the yap command and exits. It calls newProvider when the
+// server starts, after the flags are read, so that "yap version" and
+// "yap help" need none of the provider's settings. With a nil newProvider,
+// the --auth flag chooses a built-in provider.
+func MainFunc(newProvider NewProvider, opts ...Option) {
+	os.Exit(Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, newProvider, opts...))
 }
 
 const usage = `Yap is a chat server for AI coding assistants and the people who work with them.
@@ -73,8 +92,9 @@ Usage:
 Flags of serve (each also as an environment variable):
 `
 
-// Run runs the yap command with args and returns the exit code.
-func Run(ctx context.Context, args []string, stdout, stderr io.Writer, p auth.Provider, opts ...Option) int {
+// Run runs the yap command with args and returns the exit code. newProvider is
+// as for [MainFunc].
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer, newProvider NewProvider, opts ...Option) int {
 	o := &options{stores: map[string]OpenStore{}}
 	for _, opt := range opts {
 		opt(o)
@@ -107,8 +127,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, p auth.Pr
 	public := fs.String("url", env("YAP_URL", ""), "public URL clients use, https unless on loopback (YAP_URL)")
 	storeDSN := fs.String("store", env("YAP_STORE", "sqlite:yap.db"), "storage: sqlite:PATH or a postgres:// URL (YAP_STORE)")
 	policyPath := fs.String("policy", env("YAP_POLICY", ""), "policy file; without one, every person may connect (YAP_POLICY)")
+	wakeTokenCmd := fs.String("wake-token-cmd", env("YAP_WAKE_TOKEN_CMD", ""),
+		"command the wake script runs to get a token, given to agents in wake_setup (YAP_WAKE_TOKEN_CMD)")
 	authName := "built in"
-	if p == nil {
+	if newProvider == nil {
 		authName = env("YAP_AUTH", "")
 		fs.StringVar(&authName, "auth", authName, "identity provider: token (YAP_AUTH)")
 	}
@@ -120,7 +142,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, p auth.Pr
 		return 2
 	}
 	log := slog.New(slog.NewTextHandler(stderr, nil))
-	if err := serve(ctx, log, *listen, *public, *storeDSN, *policyPath, authName, p, o); err != nil {
+	cfg := config{listen: *listen, public: *public, dsn: *storeDSN, policy: *policyPath,
+		auth: authName, newProvider: newProvider, wakeTokenCmd: *wakeTokenCmd}
+	if err := serve(ctx, log, cfg, o); err != nil {
 		log.Error("yap", "err", err)
 		return 1
 	}
@@ -143,9 +167,9 @@ func builtinProvider(name string) (auth.Provider, error) {
 	case "token":
 		return token.FromEnv()
 	case "":
-		return nil, errors.New("choose an identity provider with --auth or YAP_AUTH")
+		return nil, errors.New("choose one with --auth or YAP_AUTH")
 	}
-	return nil, fmt.Errorf("unknown identity provider %q", name)
+	return nil, fmt.Errorf("%q is not a built-in one; the built-in ones are: token", name)
 }
 
 // checkPublicURL refuses plain HTTP except on loopback.
@@ -170,24 +194,40 @@ func checkPublicURL(raw string) error {
 	return fmt.Errorf("--url %s: want https://", raw)
 }
 
-func serve(ctx context.Context, log *slog.Logger, listen, public, dsn, policyPath, authName string, p auth.Provider, o *options) error {
+type config struct {
+	listen, public, dsn, policy, auth string
+	newProvider                       NewProvider
+	wakeTokenCmd                      string
+}
+
+func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error {
+	listen, public, dsn, policyPath := cfg.listen, cfg.public, cfg.dsn, cfg.policy
 	if public == "" {
 		public = "http://" + listen
 	}
 	if err := checkPublicURL(public); err != nil {
 		return err
 	}
-	if p == nil {
-		var err error
-		if p, err = builtinProvider(authName); err != nil {
-			return err
+	if strings.ContainsAny(cfg.wakeTokenCmd, "\n\r") {
+		return errors.New("--wake-token-cmd: one line, please")
+	}
+	var p auth.Provider
+	var err error
+	if cfg.newProvider != nil {
+		p, err = cfg.newProvider()
+		if err == nil && p == nil {
+			err = errors.New("no provider")
 		}
+	} else {
+		p, err = builtinProvider(cfg.auth)
+	}
+	if err != nil {
+		return fmt.Errorf("identity provider: %w", err)
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var st store.Store
-	var err error
 	scheme, _, _ := strings.Cut(dsn, ":")
 	if open, ok := o.stores[scheme]; ok {
 		st, err = open(ctx, dsn, log)
@@ -220,7 +260,8 @@ func serve(ctx context.Context, log *slog.Logger, listen, public, dsn, policyPat
 	}
 	go holder.Watch(ctx, 2*time.Second, log)
 
-	srv, err := server.New(server.Config{Store: st, Auth: p, Policy: holder, PublicURL: public, Log: log})
+	srv, err := server.New(server.Config{Store: st, Auth: p, Policy: holder, PublicURL: public, Log: log,
+		WakeTokenCmd: cfg.wakeTokenCmd})
 	if err != nil {
 		return err
 	}

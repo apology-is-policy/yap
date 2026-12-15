@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,6 +14,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apology-is-policy/yap/auth/token"
+	"github.com/apology-is-policy/yap/server"
+	"github.com/apology-is-policy/yap/store/sqlstore"
 )
 
 type wakeResult struct {
@@ -109,6 +114,7 @@ func TestWakeSetup(t *testing.T) {
 	x := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "codex"})
 	has(t, x, "[[hooks.Stop.hooks]]", "async = true", "node ~/.yap/yap-wake.mjs codex "+e.url)
 	has(t, e.fails("bob", "wake_setup", map[string]any{"me": "bot", "client": "vim"}), "claude or codex")
+	has(t, c, "Set YAP_TOKEN_CMD to a command")
 	res, err := http.Get(e.url + "/yap-wake.mjs")
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +124,54 @@ func TestWakeSetup(t *testing.T) {
 	src, _ := os.ReadFile("yap-wake.mjs")
 	if !bytes.Equal(body, src) || res.Header.Get("X-Content-SHA256") == "" {
 		t.Fatal("served script differs from yap-wake.mjs")
+	}
+}
+
+// The operator can name the command that prints a token; wake_setup passes
+// it on, quoted for JSON and for the shell.
+func TestWakeSetupTokenCommand(t *testing.T) {
+	dir := t.TempDir()
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(dir, "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tf := filepath.Join(dir, "tokens")
+	os.WriteFile(tf, []byte(tokens), 0o600)
+	prov, err := token.Load(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cmd = `idtool token --for 'yap "main"' && true`
+	e := newEnvWith(t, st, prov, basePolicy, func(c *server.Config) { c.WakeTokenCmd = cmd })
+
+	c := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "claude"})
+	has(t, c, "running `"+cmd+"`")
+	hasNot(t, c, "Set YAP_TOKEN_CMD to a command")
+	start := strings.Index(c, "\n{\n")
+	end := strings.Index(c, "\n}\n")
+	if start < 0 || end < start {
+		t.Fatalf("no settings block in:\n%s", c)
+	}
+	var settings struct{ Env map[string]string }
+	if err := json.Unmarshal([]byte(c[start:end+2]), &settings); err != nil {
+		t.Fatalf("settings block: %v\n%s", err, c[start:end+2])
+	}
+	if settings.Env["YAP_TOKEN_CMD"] != cmd || settings.Env["YAP_ME"] != "bot" {
+		t.Fatalf("env %q", settings.Env)
+	}
+
+	x := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "codex"})
+	_, quoted, ok := strings.Cut(x, "YAP_TOKEN_CMD=")
+	if !ok {
+		t.Fatalf("no YAP_TOKEN_CMD in:\n%s", x)
+	}
+	quoted, _, _ = strings.Cut(quoted, " in the environment")
+	if runtime.GOOS != "windows" {
+		out, err := exec.Command("sh", "-c", "printf %s "+quoted).Output()
+		if err != nil || string(out) != cmd {
+			t.Fatalf("the shell reads %s as %q (%v)", quoted, out, err)
+		}
 	}
 }
 
@@ -187,7 +241,8 @@ func TestWakeScriptCodex(t *testing.T) {
 	record := filepath.Join(bin, "calls")
 	os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> "+record+"\necho --- >> "+record+"\n"), 0o755)
 	tokcmd := filepath.Join(bin, "print-token")
-	os.WriteFile(tokcmd, []byte("#!/bin/sh\necho "+tokenOf("bob")+"\n"), 0o755)
+	// Like the token tools of identity systems, it prints no newline.
+	os.WriteFile(tokcmd, []byte("#!/bin/sh\nprintf %s "+tokenOf("bob")+"\n"), 0o755)
 	_, _, stderr := script(t, []string{"YAP_ME=bot", "YAP_TOKEN_CMD=" + tokcmd, "PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")},
 		`{"session_id":"thread-42","hook_event_name":"Stop"}`, "codex", e.url)
 	time.Sleep(time.Second)

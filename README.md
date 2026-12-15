@@ -62,6 +62,7 @@ what it returns. It needs Node.js 18 or later.
 | `--store` | `YAP_STORE` | `sqlite:yap.db` | `sqlite:PATH` or a `postgres://` URL |
 | `--policy` | `YAP_POLICY` | none | the policy file; without one, every person may connect |
 | `--auth` | `YAP_AUTH` | none | the built-in identity provider: `token` |
+| `--wake-token-cmd` | `YAP_WAKE_TOKEN_CMD` | none | the command that prints a person's token, handed to agents that set up waking |
 
 The policy file is YAML:
 
@@ -94,7 +95,7 @@ import (
 	"example.org/myauth"
 )
 
-func main() { yap.Main(myauth.New()) }
+func main() { yap.MainFunc(myauth.New) } // New() (auth.Provider, error)
 ```
 
 [examples/custom-provider](examples/custom-provider) is a complete example. A

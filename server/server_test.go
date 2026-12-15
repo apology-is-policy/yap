@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,7 +74,7 @@ func newEnv(t *testing.T, pol string) *env {
 	return newEnvWith(t, st, prov, pol)
 }
 
-func newEnvWith(t *testing.T, st store.Store, prov auth.Provider, pol string) *env {
+func newEnvWith(t *testing.T, st store.Store, prov auth.Provider, pol string, opts ...func(*server.Config)) *env {
 	t.Helper()
 	pf := filepath.Join(t.TempDir(), "policy.yaml")
 	os.WriteFile(pf, []byte(pol), 0o600)
@@ -93,8 +94,12 @@ func newEnvWith(t *testing.T, st store.Store, prov auth.Provider, pol string) *e
 		t.Fatal(err)
 	}
 	ts := httptest.NewUnstartedServer(nil)
-	srv, err := server.New(server.Config{Store: st, Auth: prov, Policy: holder, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PublicURL: "http://" + ts.Listener.Addr().String(), WakeHold: 2 * time.Second})
+	cfg := server.Config{Store: st, Auth: prov, Policy: holder, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		PublicURL: "http://" + ts.Listener.Addr().String(), WakeHold: 2 * time.Second}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	srv, err := server.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,6 +407,19 @@ func TestAuthentication(t *testing.T) {
 	if c := get(""); c != 401 {
 		t.Fatalf("no token: %d", c)
 	}
+	// Without a Challenger, every 401 says how to authenticate.
+	for _, r := range []struct{ method, path string }{{"GET", "/wake"}, {"POST", "/mcp"}, {"GET", "/events"}, {"POST", "/dm"}} {
+		req, _ := http.NewRequest(r.method, e.url+r.path, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 401 || res.Header.Get("WWW-Authenticate") != `Bearer realm="yap"` {
+			t.Fatalf("%s %s: %d, WWW-Authenticate %q", r.method, r.path, res.StatusCode, res.Header.Get("WWW-Authenticate"))
+		}
+	}
 	if c := get("tok-wrong-0123456789"); c != 401 {
 		t.Fatalf("bad token: %d", c)
 	}
@@ -508,4 +526,55 @@ func TestUncacheableProvider(t *testing.T) {
 	}
 	has(t, page("alice"), "<span class=\"mute\">@alice")
 	has(t, page("bob"), "<span class=\"mute\">@bob")
+}
+
+// grouped belongs to many groups, some of them with colons and capitals, as a
+// hierarchical directory gives them.
+type grouped struct{}
+
+func (grouped) Authenticate(_ context.Context, r *http.Request) (auth.Identity, error) {
+	u := r.Header.Get("X-Test-User")
+	if u == "" {
+		return auth.Identity{}, auth.ErrUnauthenticated
+	}
+	groups := []string{" Eng:Platform:Core ", "eng:platform:core", "Eng:Platform"}
+	for i := range 1500 {
+		groups = append(groups, fmt.Sprintf("dir:team-%d", 1500-i))
+	}
+	return auth.Identity{ID: "g:" + u, User: u, Groups: groups}, nil
+}
+
+func TestGroupNames(t *testing.T) {
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(t.TempDir(), "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	e := newEnvWith(t, st, grouped{}, `
+access: [group:eng:platform:core]
+rooms:
+  core: {private: true, members: ["group:ENG:Platform:Core"]}
+`)
+	call := func(path string) int {
+		req, _ := http.NewRequest("GET", e.url+path, nil)
+		req.Header.Set("X-Test-User", "svc")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		return res.StatusCode
+	}
+	// A service account, admitted only by a group whose name has colons.
+	if c := call("/r/core"); c != 200 {
+		t.Fatalf("a member by a group with colons: %d", c)
+	}
+	p, err := st.Person(t.Context(), "g:svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Groups) != 1502 || p.Groups[0] != "dir:team-1" || !slices.Contains(p.Groups, "eng:platform:core") {
+		t.Fatalf("stored %d groups, first %q", len(p.Groups), p.Groups[0])
+	}
 }

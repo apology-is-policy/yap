@@ -1,0 +1,151 @@
+package yap
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/apology-is-policy/yap/auth"
+	"github.com/apology-is-policy/yap/auth/token"
+)
+
+func run(t *testing.T, np NewProvider, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code := Run(t.Context(), args, &out, &errb, np)
+	return code, out.String(), errb.String()
+}
+
+func TestProviderBuiltOnlyToServe(t *testing.T) {
+	called := false
+	np := func() (auth.Provider, error) {
+		called = true
+		return nil, errors.New("myauth: set MYAUTH_KEY")
+	}
+	if code, out, _ := run(t, np, "version"); code != 0 || !strings.HasPrefix(out, "yap ") {
+		t.Fatalf("version: %d %q", code, out)
+	}
+	if code, out, _ := run(t, np, "help"); code != 0 || !strings.Contains(out, "yap serve") {
+		t.Fatalf("help: %d %q", code, out)
+	}
+	if called {
+		t.Fatal("version or help built the provider")
+	}
+	store := "sqlite:" + filepath.Join(t.TempDir(), "y.db")
+	code, _, errs := run(t, np, "serve", "--listen", "127.0.0.1:0", "--store", store)
+	if code != 1 || !strings.Contains(errs, "identity provider: myauth: set MYAUTH_KEY") {
+		t.Fatalf("serve with a failing provider: %d %q", code, errs)
+	}
+	nothing := func() (auth.Provider, error) { return nil, nil }
+	if code, _, errs := run(t, nothing, "serve", "--store", store); code != 1 || !strings.Contains(errs, "no provider") {
+		t.Fatalf("serve with no provider: %d %q", code, errs)
+	}
+	if code, _, errs := run(t, nil, "serve", "--store", store, "--auth", ""); code != 1 || !strings.Contains(errs, "--auth") {
+		t.Fatalf("serve without --auth: %d %q", code, errs)
+	}
+	if code, _, errs := run(t, nil, "serve", "--store", store, "--auth", "ldap"); code != 1 || !strings.Contains(errs, "token") {
+		t.Fatalf("serve with an unknown --auth: %d %q", code, errs)
+	}
+	if code, _, errs := run(t, nil, "serve", "--auth", "token", "--wake-token-cmd", "a\nb"); code != 1 || !strings.Contains(errs, "one line") {
+		t.Fatalf("a token command of two lines: %d %q", code, errs)
+	}
+}
+
+func TestCheckPublicURL(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://yap.example":     true,
+		"http://127.0.0.1:8080":   true,
+		"http://[::1]:8080":       true,
+		"http://localhost:8080":   true,
+		"http://yap.example":      false,
+		"ftp://yap.example":       false,
+		"yap.example":             false,
+		"http://127.0.0.1.nip.io": false,
+	} {
+		if err := checkPublicURL(raw); (err == nil) != ok {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
+}
+
+type bearer string
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+string(b))
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// TestServe runs the command as an operator would, with a provider built by
+// MainFunc's function and a token command for wake set-up.
+func TestServe(t *testing.T) {
+	dir := t.TempDir()
+	tf := filepath.Join(dir, "tokens")
+	os.WriteFile(tf, []byte("tok-alice-0123456789 alice\n"), 0o600)
+	np := func() (auth.Provider, error) { return token.Load(tf) }
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan int, 1)
+	var errb bytes.Buffer
+	go func() {
+		done <- Run(ctx, []string{"serve", "--listen", addr, "--store", "sqlite:" + filepath.Join(dir, "y.db"),
+			"--wake-token-cmd", "idtool token"}, &bytes.Buffer{}, &errb, np)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Errorf("exit %d", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("serve did not stop")
+		}
+	}()
+	url := "http://" + addr
+	for i := 0; ; i++ {
+		res, err := http.Get(url + "/healthz")
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == 200 {
+				break
+			}
+		}
+		if i == 100 {
+			t.Fatalf("not serving: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	s, err := c.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   url + "/mcp",
+		HTTPClient: &http.Client{Transport: bearer("tok-alice-0123456789")},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	res, err := s.CallTool(ctx, &mcp.CallToolParams{Name: "wake_setup", Arguments: map[string]any{"me": "rev", "client": "claude"}})
+	if err != nil || res.IsError {
+		t.Fatalf("wake_setup: %v %v", err, res)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(text, `"YAP_TOKEN_CMD": "idtool token"`) || !strings.Contains(text, url+"/yap-wake.mjs") {
+		t.Fatalf("wake_setup:\n%s", text)
+	}
+}

@@ -7,7 +7,7 @@ package myauth
 import (
 	"context"
 	"crypto/subtle"
-	"fmt"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -19,15 +19,20 @@ import (
 // Provider implements auth.Provider.
 type Provider struct{ key string }
 
-// New reads its settings from the environment, with its own prefix.
-func New() *Provider { return &Provider{key: os.Getenv("MYAUTH_KEY")} }
-
-// Authenticate implements auth.Provider.
-func (p *Provider) Authenticate(ctx context.Context, r *http.Request) (auth.Identity, error) {
-	if p.key == "" {
-		// Our own failure, not the caller's: Yap answers 503.
-		return auth.Identity{}, fmt.Errorf("%w: MYAUTH_KEY is not set", auth.ErrUnavailable)
+// New reads its settings from the environment, with its own prefix. Yap calls
+// it when the server starts; an error stops the server.
+func New() (auth.Provider, error) {
+	key := os.Getenv("MYAUTH_KEY")
+	if key == "" {
+		return nil, errors.New("myauth: set MYAUTH_KEY")
 	}
+	return &Provider{key: key}, nil
+}
+
+// Authenticate implements auth.Provider. A provider that asks an identity
+// service returns an error wrapping auth.ErrUnavailable when the service
+// cannot be reached, and Yap answers 503.
+func (p *Provider) Authenticate(ctx context.Context, r *http.Request) (auth.Identity, error) {
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Example-Key")), []byte(p.key)) != 1 {
 		return auth.Identity{}, auth.ErrUnauthenticated
 	}

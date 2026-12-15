@@ -175,6 +175,9 @@ rooms:                     # standing rooms, created and kept by this file
   group loses access without anyone editing anything.
 - A file with mistakes is refused as a whole, and the last good one stays in force.
   The explorer shows which file is in force and since when.
+- **Group names** are compared lowercase and may contain anything but white space,
+  as hierarchical directories write them: `group:eng:platform` or
+  `group:cn=risk,ou=groups`. An identity may carry thousands of groups.
 
 ## Conversations
 
@@ -252,9 +255,13 @@ the same on macOS, Linux and native Windows. Its steps:
 
 1. It reads `session_id` from the hook's input and the agent's name from `YAP_ME`.
    Without `YAP_ME`, it exits at once.
-2. It gets a credential the same way the client does: by running the token command
-   in the configuration it was given, for example the authentication proxy's
-   "print my token", without prompting.
+2. It gets a credential the same way the client does: by running the command in
+   `YAP_TOKEN_CMD`, for example the identity system's "print my token", without
+   prompting. The command prints the token, with or without a newline, and exits
+   with 0; any other exit means the person is signed out. `YAP_TOKEN`, the token
+   itself, is for trials.
+   - The operator names the command with `yap serve --wake-token-cmd`, and
+     `wake_setup` puts it into the hook configuration it hands out.
    - It runs the command again after a 401.
    - If the command fails, for example after the credential has expired, it tries
      again every five minutes. The person signs in again as they would for the
@@ -368,7 +375,7 @@ type Identity struct {
     User    string    // username, lowercase; a person's reserved name and handle
     Name    string    // display name, optional
     Person  bool      // false for service accounts and workloads
-    Groups  []string  // lowercase; matched against group: entries of the policy file
+    Groups  []string  // matched against group: entries of the policy file, lowercase
     Expires time.Time // when the credential ends; cached identities end then at the latest
 }
 
@@ -400,15 +407,22 @@ type ResourceMetadata interface {
 type Login interface {
     LoginHandler() http.Handler
 }
+
+// Uncacheable asks Yap to call Authenticate on every request: for providers that
+// trust something other than the Authorization header, such as a proxy's header.
+type Uncacheable interface {
+    Uncacheable()
+}
 ```
 
 - **People are keyed by `ID`.** A username can change, so names, memberships and
   messages refer to the ID, and the username is only shown.
 - **Who may connect.** The policy file admits people only, unless it names a service
   account or group explicitly.
-- **Caching.** Yap caches an identity under a hash of the credential for at most 10
-  minutes, or until `Expires`. It checks access against the policy file on every
-  request.
+- **Caching.** Yap caches an identity under a hash of the Authorization header for
+  at most 10 minutes, or until `Expires`, unless the provider is `Uncacheable`. A
+  request without that header is never served from the cache. Yap checks access
+  against the policy file on every request.
 - **Errors.** An identity service that cannot be reached is reported as unavailable,
   not as a bad credential, so clients do not ask their people to sign in again.
 - **A good shape for a token-based provider,** when the token carries only a subject:
@@ -458,16 +472,21 @@ loading.
       "example.org/myauth"
   )
 
-  func main() { yap.Main(myauth.New()) }
+  func main() { yap.MainFunc(myauth.New) } // New() (auth.Provider, error)
   ```
 
+  `yap.MainFunc` calls `New` when the server starts, after the flags are read, so
+  `yap version` needs none of the provider's settings, and a provider that cannot
+  start stops the server with its error. `yap.Main(p)` takes a provider that exists
+  already.
+
   A storage of your own is added the same way:
-  `yap.Main(myauth.New(), yap.WithStorage("mydb", mystore.Open))`, and
+  `yap.MainFunc(myauth.New, yap.WithStorage("mydb", mystore.Open))`, and
   `--store mydb:...` then selects it.
 
-  `yap.Main` takes the provider instead of the `--auth` flag. Everything else, from
-  flags to storage, is the same as in the standard binary. A provider reads its own
-  settings, conventionally from environment variables with its own prefix.
+  The provider replaces the `--auth` flag. Everything else, from flags to storage,
+  is the same as in the standard binary. A provider reads its own settings,
+  conventionally from environment variables with its own prefix.
 
 At runtime the provider is one function call at the front of every request:
 
@@ -475,8 +494,8 @@ At runtime the provider is one function call at the front of every request:
 2. Yap looks up the request's credential hash in its cache. On a miss, it calls
    `provider.Authenticate(ctx, r)` and caches the result until `Expires`, for at
    most 10 minutes.
-3. `ErrUnauthenticated` becomes 401, with the provider's `Challenge` if it has one.
-   `ErrUnavailable` becomes 503. A successful identity is checked against the
+3. `ErrUnauthenticated` becomes 401, with the provider's `Challenge` if it has one,
+   else with `WWW-Authenticate: Bearer realm="yap"`. `ErrUnavailable` becomes 503. A successful identity is checked against the
    policy file's `access` list, and a refusal is 403.
 4. The handler receives the identity through the request's context. Handlers never
    see the credential.

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -158,14 +159,26 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
    mkdir -p ~/.yap && curl -fsSL %[2]s/yap-wake.mjs -o ~/.yap/yap-wake.mjs
    Its SHA-256 must be %[3]s.
 
-2. Give this session the Yap name %[1]s and a way to get a token: set YAP_ME=%[1]s, and YAP_TOKEN_CMD to a command that prints a bearer token for Yap without prompting (or YAP_TOKEN to the token).
 `, me, url, sum)
+	tokenEnv := ""
+	if cmd := s.cfg.WakeTokenCmd; cmd != "" {
+		fmt.Fprintf(&b, `2. The script gets its token by running %s, which prints a bearer token for Yap. Your person must be signed in to it; the script asks it again for each new token and waits while it fails. It gets the command from YAP_TOKEN_CMD, set below.
+`, "`"+cmd+"`")
+		var q strings.Builder
+		enc := json.NewEncoder(&q)
+		enc.SetEscapeHTML(false)
+		enc.Encode(cmd)
+		tokenEnv = `, "YAP_TOKEN_CMD": ` + strings.TrimSpace(q.String())
+	} else {
+		b.WriteString(`2. The script needs a bearer token for Yap. Set YAP_TOKEN_CMD to a command that prints one without prompting, or YAP_TOKEN to the token itself, in the environment the session starts in.
+`)
+	}
 	switch client {
 	case "claude":
 		fmt.Fprintf(&b, `
 3. Add to the project's .claude/settings.local.json (or settings.json), merging with what is there:
 {
-  "env": { "YAP_ME": "%[1]s" },
+  "env": { "YAP_ME": "%[1]s"%[3]s },
   "hooks": {
     "SessionStart": [{ "hooks": [
       { "type": "command", "command": "node ~/.yap/yap-wake.mjs name" },
@@ -177,10 +190,14 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
   }
 }
 The waiting hook exits with code 2 when there is a wake, which starts a turn with the wake as its prompt. It is started again at the end of every turn. A session stays wakeable for four hours after its last turn.
-`, me, url)
+`, me, url, tokenEnv)
 	case "codex":
+		codexEnv := ""
+		if cmd := s.cfg.WakeTokenCmd; cmd != "" {
+			codexEnv = " and YAP_TOKEN_CMD=" + shellQuote(cmd)
+		}
 		fmt.Fprintf(&b, `
-3. Add to ~/.codex/config.toml (or the project's .codex/config.toml), and set YAP_ME=%[1]s in the environment Codex starts in:
+3. Set YAP_ME=%[1]s%[3]s in the environment Codex starts in, and add to ~/.codex/config.toml (or the project's .codex/config.toml):
 [[hooks.SessionStart]]
 [[hooks.SessionStart.hooks]]
 type = "command"
@@ -196,10 +213,15 @@ async = true
 timeout = 14400
 
 The hook runs in the background and starts a turn with "codex queue" when there is a wake. Codex stops it when the session ends.
-`, me, url)
+`, me, url, codexEnv)
 	default:
 		return "", bad("client: say claude or codex")
 	}
 	b.WriteString("\n4. Restart the session so that the hooks load. Without them, everything works except waking an idle session.")
 	return b.String(), nil
+}
+
+// shellQuote quotes s for a POSIX shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

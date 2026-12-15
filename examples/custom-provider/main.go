@@ -7,4 +7,4 @@ import (
 	"example.org/custom-provider/myauth"
 )
 
-func main() { yap.Main(myauth.New()) }
+func main() { yap.MainFunc(myauth.New) }
