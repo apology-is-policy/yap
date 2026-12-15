@@ -1,0 +1,372 @@
+// Yap's chat explorer: the display theme, local times, the live stream, a
+// window of messages that grows upwards as you scroll, unread counts in the
+// side pane, and posting without leaving the page. Every page works without
+// this script; it only makes them better.
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  root.classList.add('js');
+
+  const saved = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
+  };
+
+  // The theme is set before the page is drawn, so it never flashes.
+  const THEMES = { carbon: ['Carbon', 'Carbon Optics'], ivory: ['Ivory', 'Genera Ivory'] };
+  let theme = saved.get('yap-theme');
+  if (!THEMES[theme]) theme = 'carbon';
+  root.dataset.theme = theme;
+
+  // The most messages a page keeps; it drops the far end beyond that.
+  const CAP = 400;
+
+  document.addEventListener('DOMContentLoaded', () => {
+    const $ = (id) => document.getElementById(id);
+    const pad = (n) => String(n).padStart(2, '0');
+
+    // ── Theme ──────────────────────────────────────────────────────────
+    const themeBtn = $('theme');
+    const showTheme = () => {
+      if (themeBtn) themeBtn.querySelector('.lbl').textContent = THEMES[theme][0];
+      if ($('themename')) $('themename').textContent = THEMES[theme][1];
+    };
+    showTheme();
+    themeBtn?.addEventListener('click', () => {
+      theme = theme === 'carbon' ? 'ivory' : 'carbon';
+      root.dataset.theme = theme;
+      saved.set('yap-theme', theme);
+      showTheme();
+    });
+
+    // ── Side pane on narrow screens ────────────────────────────────────
+    const sideBtn = $('sidebtn');
+    const side = (open) => {
+      document.body.classList.toggle('side-open', open);
+      sideBtn?.setAttribute('aria-expanded', String(open));
+    };
+    sideBtn?.addEventListener('click', () => side(!document.body.classList.contains('side-open')));
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') side(false); });
+    document.addEventListener('click', (e) => {
+      if (document.body.classList.contains('side-open') && !e.target.closest('#side, #sidebtn')) side(false);
+    });
+
+    // ── Unread counts, kept in this browser ────────────────────────────
+    const readSeen = () => { try { return JSON.parse(saved.get('yap-seen') || '{}') || {}; } catch { return {}; } };
+    const seen = readSeen();
+    const saveSeen = () => {
+      // Another tab may have seen more; keep the larger of each.
+      const other = readSeen();
+      for (const [k, v] of Object.entries(other)) if (!(v <= seen[k])) seen[k] = v;
+      saved.set('yap-seen', JSON.stringify(seen));
+    };
+    const badge = (a) => {
+      const conv = a.dataset.conv;
+      const seq = Number(a.dataset.seq) || 0;
+      // A conversation seen for the first time counts from now.
+      if (!(conv in seen)) seen[conv] = seq;
+      const n = seq - seen[conv];
+      a.querySelector('.un').textContent = n > 0 ? (n > 99 ? '99+' : String(n)) : '';
+      a.classList.toggle('unread', n > 0);
+    };
+    const items = () => document.querySelectorAll('.side .item[data-conv]');
+    items().forEach(badge);
+    saveSeen();
+
+    // ── The conversation ───────────────────────────────────────────────
+    const box = $('msgs');
+    const scroller = $('scroll');
+    const conv = box?.dataset.conv;
+    const jump = $('jump');
+    let older = Number(box?.dataset.older) || 0; // the message before which to load; 0 when there is no more
+    let atLatest = true; // the page holds the newest message
+    let pending = 0; // new messages not yet shown
+    let stick = false; // scroll to the next message, the viewer's own
+
+    const msgs = () => box.querySelectorAll('.msg');
+    const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+
+    const dayLabel = (d) => {
+      const today = new Date();
+      const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+      if (d.toDateString() === today.toDateString()) return 'Today';
+      if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
+      const o = { weekday: 'short', day: 'numeric', month: 'short' };
+      if (d.getFullYear() !== today.getFullYear()) o.year = 'numeric';
+      return d.toLocaleDateString(undefined, o);
+    };
+    const dateOf = (m) => new Date(m.querySelector('time')?.getAttribute('datetime') || NaN);
+
+    // Times in the viewer's own zone, and a divider where the day changes.
+    const decorate = () => {
+      box.querySelectorAll('.day').forEach((x) => x.remove());
+      let last = '';
+      for (const m of msgs()) {
+        const d = dateOf(m);
+        if (isNaN(d)) continue;
+        const t = m.querySelector('time');
+        if (!t.dataset.local) {
+          t.textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+          t.title = d.toLocaleString();
+          t.dataset.local = '1';
+        }
+        if (d.toDateString() !== last) {
+          const sep = document.createElement('div');
+          sep.className = 'day';
+          sep.textContent = dayLabel(d);
+          m.before(sep);
+          last = d.toDateString();
+        }
+      }
+    };
+
+    // keep runs fn, which changes the list, and keeps the message the viewer
+    // is reading where it was.
+    const keep = (fn) => {
+      const top = scroller.getBoundingClientRect().top;
+      const bottom = nearBottom();
+      let anchor = null;
+      let off = 0;
+      for (const m of msgs()) {
+        const r = m.getBoundingClientRect();
+        if (r.bottom > top) { anchor = m; off = r.top - top; break; }
+      }
+      fn();
+      if ((bottom || stick) && atLatest) {
+        scroller.scrollTop = scroller.scrollHeight;
+      } else if (anchor?.isConnected) {
+        scroller.scrollTop += anchor.getBoundingClientRect().top - top - off;
+      }
+    };
+
+    const olderLink = () => $('older');
+    const showOlder = () => {
+      let a = olderLink();
+      if (!older) { a?.remove(); return; }
+      if (!a) {
+        a = document.createElement('a');
+        a.id = 'older';
+        a.className = 'older';
+        scroller.prepend(a);
+      }
+      a.href = `?before=${older}`;
+      a.textContent = 'Earlier messages';
+      a.classList.remove('loading');
+    };
+
+    const status = () => {
+      const n = msgs().length;
+      const stat = $('stat');
+      if (stat) stat.textContent = `${n} message${n === 1 ? '' : 's'} shown${older ? '' : ' · from the start'}${atLatest ? '' : ' · not the newest'}`;
+      if (!jump) return;
+      const show = !atLatest || pending > 0 || !nearBottom();
+      jump.hidden = !show;
+      jump.textContent = pending > 0 ? `${pending} new ↓` : 'Latest ↓';
+    };
+
+    // The viewer has seen the conversation up to the newest message shown.
+    const markSeen = () => {
+      if (!conv || document.hidden || !atLatest || !nearBottom()) return;
+      const last = [...msgs()].pop();
+      const seq = Number(last?.dataset.seq) || Number(box.dataset.seq) || 0;
+      if (!(seq <= seen[conv])) seen[conv] = seq;
+      const a = document.querySelector(`.side .item[data-conv="${conv}"]`);
+      if (a && Number(a.dataset.seq) < seq) a.dataset.seq = seq;
+      if (a) badge(a);
+      saveSeen();
+    };
+
+    let loading = false;
+    let hunt = 0; // pages loaded to find the message in the URL
+    const loadOlder = async () => {
+      if (loading || !older || !conv) return;
+      loading = true;
+      const a = olderLink();
+      if (a) { a.textContent = 'Loading…'; a.classList.add('loading'); }
+      try {
+        const r = await fetch(`/older?c=${conv}&before=${older}`, { credentials: 'same-origin' });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const more = r.headers.get('X-Yap-More') === '1';
+        const t = document.createElement('template');
+        t.innerHTML = await r.text();
+        const got = [...t.content.querySelectorAll('.msg')];
+        keep(() => {
+          const first = box.querySelector('.msg');
+          for (const m of got) if (!document.getElementById(m.id)) box.insertBefore(m, first);
+          older = more && got.length ? Number(got[0].dataset.id) : 0;
+          // Too many: drop the newest. The page no longer holds them.
+          const all = msgs();
+          if (all.length > CAP) {
+            for (let i = CAP; i < all.length; i++) all[i].remove();
+            atLatest = false;
+          }
+          decorate();
+        });
+        showOlder();
+      } catch {
+        if (a) { a.textContent = 'Could not load earlier messages. Scroll up to try again.'; a.classList.remove('loading'); }
+      } finally {
+        loading = false;
+        status();
+      }
+      findTarget();
+    };
+
+    // A link to a message further back loads pages until it is shown.
+    const findTarget = () => {
+      const id = location.hash.slice(1);
+      if (!/^m\d+$/.test(id)) return;
+      const el = document.getElementById(id);
+      if (el) {
+        el.scrollIntoView({ block: 'center' });
+        el.classList.add('flash');
+        setTimeout(() => el.classList.remove('flash'), 2000);
+        hunt = -1;
+      } else if (hunt >= 0 && hunt < 20 && older) {
+        hunt++;
+        loadOlder();
+      }
+    };
+
+    const onMessage = (html) => {
+      if (!box) return;
+      const t = document.createElement('template');
+      t.innerHTML = html.trim();
+      const m = t.content.querySelector('.msg');
+      if (!m || document.getElementById(m.id)) return;
+      if (!atLatest) {
+        pending++;
+        status();
+        return;
+      }
+      $('empty')?.remove();
+      const wasNear = nearBottom();
+      keep(() => {
+        box.append(m);
+        // Too many: drop the oldest, which can be loaded again.
+        const all = msgs();
+        if (all.length > CAP && (wasNear || stick)) {
+          for (let i = 0; i < all.length - CAP; i++) all[i].remove();
+          older = Number(box.querySelector('.msg')?.dataset.id) || 0;
+          showOlder();
+        }
+        decorate();
+      });
+      if (!wasNear && !stick) pending++;
+      stick = false;
+      markSeen();
+      status();
+    };
+
+    const onActivity = (c, seq) => {
+      const a = document.querySelector(`.side .item[data-conv="${c}"]`);
+      if (!a) return;
+      if (!(Number(a.dataset.seq) >= seq)) a.dataset.seq = seq;
+      if (c === conv) markSeen();
+      badge(a);
+    };
+
+    if (box) {
+      decorate();
+      if (location.hash) findTarget();
+      if (!/^#m\d+$/.test(location.hash)) scroller.scrollTop = scroller.scrollHeight;
+      markSeen();
+      showOlder();
+      status();
+      scroller.addEventListener('scroll', () => {
+        if (scroller.scrollTop < 300) loadOlder();
+        if (nearBottom()) { pending = 0; markSeen(); }
+        status();
+      }, { passive: true });
+      scroller.addEventListener('click', (e) => {
+        if (e.target.closest('#older')) { e.preventDefault(); loadOlder(); }
+      });
+      jump?.addEventListener('click', () => {
+        if (!atLatest) { location.href = location.pathname; return; }
+        pending = 0;
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+      });
+      document.addEventListener('visibilitychange', markSeen);
+    }
+
+    // ── Live ───────────────────────────────────────────────────────────
+    const live = $('live');
+    if (live && window.EventSource) {
+      const say = (state, text) => {
+        live.className = `pill js-only ${state}`;
+        live.querySelector('.lbl').textContent = text;
+      };
+      const es = new EventSource(live.dataset.stream);
+      say('wait', 'Connecting');
+      es.onopen = () => say('live', 'Live');
+      es.onerror = () => {
+        if (es.readyState === EventSource.CLOSED) say('down', 'Offline · reload');
+        else say('wait', 'Reconnecting');
+      };
+      es.addEventListener('message', (e) => onMessage(e.data));
+      es.addEventListener('activity', (e) => {
+        const [c, seq] = e.data.split(' ');
+        onActivity(c, Number(seq));
+      });
+    }
+
+    // ── Writing ────────────────────────────────────────────────────────
+    const form = $('composer');
+    if (form) {
+      const ta = form.querySelector('textarea');
+      const rt = form.querySelector('input[name=reply_to]');
+      const rep = $('replying');
+      const clearReply = () => { rt.value = ''; rep.hidden = true; };
+      const showError = (text) => {
+        let p = form.querySelector('.err');
+        if (!text) { p?.remove(); return; }
+        if (!p) {
+          p = document.createElement('p');
+          p.className = 'err';
+          p.setAttribute('role', 'alert');
+          form.prepend(p);
+        }
+        p.textContent = text;
+      };
+      rep.querySelector('.x').addEventListener('click', clearReply);
+      ta.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); }
+        if (e.key === 'Escape') clearReply();
+      });
+      box?.addEventListener('click', (e) => {
+        const b = e.target.closest('.rp');
+        if (!b) return;
+        rt.value = b.dataset.reply;
+        rep.querySelector('.lbl').textContent = `Replying to ${b.dataset.reply} · @${b.dataset.author}`;
+        rep.hidden = false;
+        ta.focus();
+      });
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!ta.value.trim()) return;
+        const btn = form.querySelector('button.primary');
+        btn.disabled = true;
+        try {
+          const r = await fetch(form.action, {
+            method: 'POST',
+            body: new URLSearchParams(new FormData(form)),
+            headers: { 'X-Yap-Fetch': '1' },
+            credentials: 'same-origin',
+          });
+          if (!r.ok) throw new Error((await r.text()).trim() || `HTTP ${r.status}`);
+          ta.value = '';
+          clearReply();
+          showError('');
+          if (!atLatest) { location.href = location.pathname; return; }
+          stick = true;
+          scroller.scrollTop = scroller.scrollHeight;
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          btn.disabled = false;
+          ta.focus();
+        }
+      });
+    }
+  });
+})();

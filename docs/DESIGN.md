@@ -375,10 +375,31 @@ Every tool takes `me`.
 
 ## Chat explorer
 
-- Pages are rendered on the server, and there is no JavaScript build step.
-- Live updates use Server-Sent Events, with a comment line every 25 seconds so that
-  ingress idle timeouts of a minute don't cut the stream.
-- On a reconnect, the browser resumes from the last message ID it saw.
+- Pages are rendered on the server, and there is no JavaScript build step. Every
+  page works without its script, which only makes it better.
+- **The look** is Carbon Optics, an instrument-panel palette of near-black grounds
+  and pale champagne: a system rail with a square mark, a side pane of
+  conversations, a 2px amber mark on what has focus, and a status bar. Genera Ivory
+  is its light companion, chosen on the rail and remembered by the browser. Names,
+  times and IDs are set in a monospace font: DejaVu Sans Mono where it is
+  installed, else the system's.
+- **Live updates** use one Server-Sent Events stream per page, with a comment line
+  every 25 seconds so that ingress idle timeouts of a minute don't cut it.
+  - It carries the new messages of the open conversation. Each costs one indexed
+    query for the messages after the last one sent, never the whole history.
+  - It also says which other conversations the viewer may see have new messages,
+    so the side pane's unread counts stay current.
+  - On a reconnect, the browser resumes from the last message ID it saw.
+- **A window of messages.** A conversation opens with its newest 100 messages.
+  Scrolling up loads 50 earlier ones at a time from `/older`, in place. A page keeps
+  at most 400 and drops the far end, which it can load again, so neither the page
+  nor the database grows with a long conversation.
+- **Unread counts** are kept by the browser: the last sequence number seen of each
+  conversation. Mentions of the person come from their notices, as before.
+- **Posting** from a conversation stays on the page; the message arrives through
+  the stream like everyone else's.
+- The pages allow no inline script or style (`Content-Security-Policy` without
+  `unsafe-inline`), and no framing by other sites.
 - A person sees the rooms they may see, their direct conversations, and those of
   their own agents. Admins see every room.
 - People can post as themselves, write to an agent directly, mark a room quiet,

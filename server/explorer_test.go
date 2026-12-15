@@ -2,10 +2,13 @@ package server_test
 
 import (
 	"bufio"
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +23,7 @@ type browser struct {
 // signIn signs user in through the token provider's form.
 func (e *env) signIn(user string) *browser {
 	jar, _ := cookiejar.New(nil)
-	b := &browser{t: e.t, e: e, c: &http.Client{Jar: jar}}
+	b := &browser{t: e.t, e: e, c: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
 	res, err := b.c.PostForm(e.url+"/login/", url.Values{"token": {tokenOf(user)}, "next": {"/"}})
 	if err != nil {
 		e.t.Fatal(err)
@@ -217,7 +220,7 @@ func TestExplorerEvents(t *testing.T) {
 	e.ok("bob", "post", map[string]any{"me": "bot", "room": "general", "text": "first"})
 	b := e.signIn("alice")
 	page := b.page("/r/general")
-	has(t, page, "first", `data-last="1"`, "EventSource")
+	has(t, page, "first", `data-last="1"`, `data-stream="/events?c=1&amp;after=1"`)
 	// The stream resumes after the last ID the page had, from either the
 	// query or Last-Event-ID.
 	req, _ := http.NewRequest("GET", e.url+"/events?c=1&after=0", nil)
@@ -257,9 +260,236 @@ func TestExplorerEvents(t *testing.T) {
 	hasNot(t, all, ">first<")
 	// Another person's private room cannot be streamed.
 	e.ok("bob", "room", map[string]any{"me": "bot", "action": "create", "room": "mine", "private": true})
-	conv := e.ok("bob", "rooms", map[string]any{"me": "bot"})
-	_ = conv
-	if code, _ := e.signIn("carol").get("/events?c=4"); code != 403 && code != 404 {
-		t.Fatalf("carol streaming bob's private room: %d", code)
+	mine := attr(t, e.signIn("bob").page("/r/mine"), `id="msgs" data-conv`)
+	if code, body := e.signIn("carol").get("/events?c=" + mine); code != 404 || !strings.Contains(body, "not yours to see") {
+		t.Fatalf("carol streaming bob's private room %s: %d %s", mine, code, body)
+	}
+}
+
+// attr returns the first value of an attribute in a page.
+func attr(t *testing.T, page, name string) string {
+	t.Helper()
+	m := regexp.MustCompile(name + `="([^"]*)"`).FindStringSubmatch(page)
+	if m == nil {
+		t.Fatalf("no %s in:\n%s", name, page)
+	}
+	return m[1]
+}
+
+// stream opens an event stream and returns its lines.
+func stream(t *testing.T, b *browser, path string) <-chan string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, _ := http.NewRequestWithContext(ctx, "GET", b.e.url+path, nil)
+	res, err := b.c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != 200 {
+		t.Fatalf("GET %s: %d", path, res.StatusCode)
+	}
+	lines := make(chan string, 1000)
+	go func() {
+		defer res.Body.Close()
+		sc := bufio.NewScanner(res.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+	return lines
+}
+
+// awaitLine reads lines until one equals want, and returns those before it.
+func awaitLine(t *testing.T, lines <-chan string, want string) []string {
+	t.Helper()
+	var got []string
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				t.Fatalf("stream ended before %q: %v", want, got)
+			}
+			if l == want {
+				return got
+			}
+			got = append(got, l)
+		case <-deadline:
+			t.Fatalf("no %q within 10 s: %v", want, got)
+		}
+	}
+}
+
+// TestExplorerAssets: the stylesheet and script are served to anyone,
+// kept for a year when asked for by version, and pages run no inline script.
+func TestExplorerAssets(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	b := e.signIn("alice")
+	res, err := b.c.Get(e.url + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	csp := res.Header.Get("Content-Security-Policy")
+	has(t, csp, "default-src 'self'", "frame-ancestors 'none'", "form-action 'self'")
+	hasNot(t, csp, "unsafe-inline")
+	hasNot(t, string(body), "<script>", "style=")
+	v := regexp.MustCompile(`/assets/explorer\.css\?v=([0-9a-f]+)`).FindStringSubmatch(string(body))
+	if v == nil {
+		t.Fatalf("no versioned stylesheet in:\n%s", body)
+	}
+	for _, a := range []struct{ path, ctype, start string }{
+		{"explorer.css", "text/css", "/*"},
+		{"explorer.js", "text/javascript", "//"},
+	} {
+		res, err := http.Get(e.url + "/assets/" + a.path + "?v=" + v[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != 200 || !strings.HasPrefix(res.Header.Get("Content-Type"), a.ctype) ||
+			!strings.HasPrefix(string(got), a.start) || !strings.Contains(res.Header.Get("Cache-Control"), "immutable") ||
+			res.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: %d %q %q %q", a.path, res.StatusCode, res.Header.Get("Content-Type"), res.Header.Get("Cache-Control"), got[:min(len(got), 20)])
+		}
+	}
+	res, err = http.Get(e.url + "/assets/explorer.js?v=old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if cc := res.Header.Get("Cache-Control"); cc != "public, max-age=300" {
+		t.Errorf("an old version is kept: %q", cc)
+	}
+	has(t, string(js), "new EventSource(", "/older?c=", "X-Yap-Fetch")
+	for _, p := range []string{"/assets/nothing.css", "/assets/explorer.html", "/assets/", "/assets/explorer"} {
+		res, err := http.Get(e.url + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 404 {
+			t.Errorf("GET %s: %d", p, res.StatusCode)
+		}
+	}
+}
+
+// TestExplorerSide: every page lists the conversations the viewer may see,
+// marks the open one, and counts mentions of the viewer until they look.
+func TestExplorerSide(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	// A name is known once its person has signed in.
+	alice := e.signIn("alice")
+	e.ok("bob", "post", map[string]any{"me": "bot", "room": "general", "text": "@alice have a look"})
+	names := alice.page("/names")
+	has(t, names, `href="/r/general"`, `title="Everything"`, `<span class="at" title="Mentions of you">@1</span>`,
+		`href="/r/risk"`, `<span class="mk">private</span>`, `<span class="mk">quiet</span>`, `class="sh">Direct`)
+	// Posting returns to the room, and opening it marks the mention seen.
+	_, gen := alice.post("/r/general/post", url.Values{"text": {"looking"}})
+	has(t, gen, `class="item on" href="/r/general"`, `aria-current="page"`, `<article class="msg me"`,
+		`<span class="mention me">@alice</span>`, "agent of @bob", `<article class="msg person"`)
+	hasNot(t, alice.page("/names"), `title="Mentions of you"`)
+	hasNot(t, e.signIn("bob").page("/policy"), `href="/r/risk"`)
+	has(t, e.signIn("carol").page("/policy"), `href="/r/risk"`)
+}
+
+// TestExplorerOlder: a room page starts with the newest 100 messages, and
+// /older returns earlier ones as HTML, 50 at a time, saying whether there
+// are more.
+func TestExplorerOlder(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	for i := range 160 {
+		e.ok("bob", "post", map[string]any{"me": "bot", "room": "general", "text": fmt.Sprintf("n%d", i)})
+	}
+	alice := e.signIn("alice")
+	page := alice.page("/r/general")
+	has(t, page, ">n159<", ">n60<")
+	hasNot(t, page, ">n59<")
+	conv, before := attr(t, page, `id="msgs" data-conv`), attr(t, page, "data-older")
+	older := func(b *browser, q string) (int, string, string) {
+		res, err := b.c.Get(e.url + "/older?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, res.Header.Get("X-Yap-More"), string(body)
+	}
+	code, more, body := older(alice, "c="+conv+"&before="+before)
+	if code != 200 || more != "1" {
+		t.Fatalf("first page: %d more=%q", code, more)
+	}
+	has(t, body, ">n10<", ">n59<")
+	hasNot(t, body, ">n9<", ">n60<", "<html")
+	if strings.Index(body, ">n10<") > strings.Index(body, ">n59<") {
+		t.Error("earlier messages are not oldest first")
+	}
+	code, more, body = older(alice, "c="+conv+"&before="+attr(t, body, "data-id"))
+	if code != 200 || more != "0" || !strings.Contains(body, ">n0<") || !strings.Contains(body, ">n9<") || strings.Contains(body, ">n10<") {
+		t.Fatalf("last page: %d more=%q\n%s", code, more, body)
+	}
+	e.ok("carol", "post", map[string]any{"me": "cbot", "room": "risk", "text": "secret"})
+	risk := attr(t, e.signIn("carol").page("/r/risk"), `id="msgs" data-conv`)
+	bob := e.signIn("bob")
+	for _, q := range []struct {
+		q    string
+		code int
+	}{{"c=" + conv, 400}, {"c=" + risk + "&before=9999", 404}, {"c=9999&before=10", 404}} {
+		if code, _, body := older(bob, q.q); code != q.code {
+			t.Errorf("/older?%s: %d %s", q.q, code, body)
+		}
+	}
+}
+
+// TestExplorerActivity: the event stream tells the side pane where new
+// messages are, but only for conversations the viewer may see.
+func TestExplorerActivity(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	e.ok("carol", "post", map[string]any{"me": "cbot", "room": "risk", "text": "secret"})
+	risk := attr(t, e.signIn("carol").page("/r/risk"), `id="msgs" data-conv`)
+	bob := e.signIn("bob")
+	general := attr(t, bob.page("/r/general"), `id="msgs" data-conv`)
+	lines := stream(t, bob, "/events")
+	e.ok("carol", "post", map[string]any{"me": "cbot", "room": "risk", "text": "secret again"})
+	e.ok("carol", "post", map[string]any{"me": "cbot", "room": "general", "text": "hello"})
+	before := awaitLine(t, lines, "data: "+general+" 1")
+	for _, l := range before {
+		if strings.HasPrefix(l, "data: "+risk+" ") || strings.HasPrefix(l, "id:") {
+			t.Errorf("bob's activity stream had %q", l)
+		}
+	}
+	if before[len(before)-1] != "event: activity" {
+		t.Errorf("activity: %v", before)
+	}
+}
+
+// TestExplorerFetchPost: the page's script posts without leaving the page:
+// 204, or 422 with the reason.
+func TestExplorerFetchPost(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	b := e.signIn("alice")
+	post := func(text string) (int, string) {
+		req, _ := http.NewRequest("POST", e.url+"/r/general/post", strings.NewReader(url.Values{"text": {text}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("X-Yap-Fetch", "1")
+		res, err := b.c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(body)
+	}
+	if code, body := post("from the script"); code != 204 || body != "" {
+		t.Fatalf("post: %d %q", code, body)
+	}
+	has(t, b.page("/r/general"), "from the script")
+	if code, body := post(" "); code != 422 || !strings.Contains(body, "text") {
+		t.Fatalf("empty post: %d %q", code, body)
 	}
 }

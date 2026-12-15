@@ -280,6 +280,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error 
 	}
 	go holder.Watch(ctx, 2*time.Second, log)
 
+	server.Version = version()
 	srv, err := server.New(server.Config{Store: st, Auth: p, Policy: holder, PublicURL: public, Log: log,
 		WakeTokenCmd: cfg.wakeTokenCmd})
 	if err != nil {

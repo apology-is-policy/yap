@@ -3,13 +3,18 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +30,55 @@ var explorerFS embed.FS
 
 var pages = template.Must(template.New("").ParseFS(explorerFS, "explorer.html"))
 
+// The explorer's stylesheet and script.
+//
+//go:embed assets
+var assetFS embed.FS
+
+// assetVersion changes whenever an asset does. Pages ask for assets with it,
+// so browsers may keep them for a year.
+var assetVersion = func() string {
+	h := sha256.New()
+	fs.WalkDir(assetFS, "assets", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := assetFS.ReadFile(p)
+			fmt.Fprintf(h, "%s %d\n", p, len(b))
+			h.Write(b)
+		}
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}()
+
+var assetTypes = map[string]string{
+	".css": "text/css; charset=utf-8",
+	".js":  "text/javascript; charset=utf-8",
+}
+
+// serveAsset serves the explorer's assets to anyone: they hold nothing
+// private.
+func serveAsset(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("file")
+	ct, ok := assetTypes[path.Ext(name)]
+	b, err := assetFS.ReadFile("assets/" + name)
+	if !ok || err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Query().Get("v") == assetVersion {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+	}
+	w.Write(b)
+}
+
+// pagePolicy lets pages load only the explorer's own assets: no inline
+// script or style, no framing by other sites, and forms only to Yap.
+const pagePolicy = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 // heartbeat keeps event streams alive through ingress idle timeouts.
 const heartbeat = 25 * time.Second
 
@@ -36,12 +90,14 @@ func (s *Server) routeExplorer() {
 	post := func(pattern string, h func(http.ResponseWriter, *http.Request, *viewer)) {
 		s.mux.Handle("POST "+pattern, http.NewCrossOriginProtection().Handler(s.browser(h)))
 	}
+	s.mux.HandleFunc("GET /assets/{file}", serveAsset)
 	get("/{$}", s.xHome)
 	get("/r/{room}", s.xRoom)
 	get("/d/{id}", s.xDirect)
 	get("/names", s.xNames)
 	get("/policy", s.xPolicy)
 	get("/events", s.xEvents)
+	get("/older", s.xOlder)
 	post("/r/{room}/post", s.xPostRoom)
 	post("/r/{room}/quiet", s.xQuiet)
 	post("/r/{room}/archive", s.xArchive)
@@ -94,21 +150,105 @@ func (s *Server) browser(h func(http.ResponseWriter, *http.Request, *viewer)) ht
 
 func (s *Server) problem(w http.ResponseWriter, code int, text string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", pagePolicy)
 	w.WriteHeader(code)
-	pages.ExecuteTemplate(w, "problem", map[string]string{"Text": text, "MCP": strings.TrimRight(s.cfg.PublicURL, "/") + "/mcp"})
+	pages.ExecuteTemplate(w, "problem", map[string]string{"Text": text, "MCP": strings.TrimRight(s.cfg.PublicURL, "/") + "/mcp", "V": assetVersion})
 }
 
-// base is what every page's header needs.
+// base is what every page's frame needs: the rail, the side pane and the
+// status bar.
 type base struct {
 	Title      string
+	Context    string // what the rail shows after the name
 	Me         *viewer
 	CanSignOut bool
 	Err        string
+	Side       []sideGroup
+	Stream     string // the page's event stream
+	Version, V string // Yap's version, and the assets'
 }
 
-func (s *Server) base(r *http.Request, v *viewer, title string) base {
+type sideGroup struct {
+	Title string
+	Items []sideItem
+}
+
+// sideItem is a conversation in the side pane, and on the overview.
+type sideItem struct {
+	Href, Label, Topic string
+	Conv, Seq          int64
+	Tags               []string
+	Mark               string // the one tag the side pane shows
+	Mentions           int    // notices for the viewer not yet seen
+	Active, Dim        bool
+}
+
+// page returns the frame of a page about the conversation active, or of no
+// conversation if active is 0.
+func (s *Server) page(r *http.Request, v *viewer, title, where string, active int64) (base, error) {
+	ctx := r.Context()
+	st := s.cfg.Store
 	_, login := s.cfg.Auth.(auth.Login)
-	return base{Title: title, Me: v, CanSignOut: login, Err: r.URL.Query().Get("err")}
+	b := base{Title: title, Context: where, Me: v, CanSignOut: login, Err: r.URL.Query().Get("err"),
+		Stream: "/events", Version: Version, V: assetVersion}
+	ns, err := st.PendingNotices(ctx, v.Handle, 200)
+	if err != nil {
+		return b, err
+	}
+	mentions := map[int64]int{}
+	for _, n := range ns {
+		mentions[n.Conv]++
+	}
+	item := func(c store.Conversation, t []string) sideItem {
+		it := sideItem{Href: convHref(c), Label: label(c), Topic: c.Topic, Conv: c.ID, Seq: c.LastSeq, Tags: t,
+			Mentions: mentions[c.ID], Active: c.ID == active, Dim: c.Archived}
+		for _, m := range []string{"archived", "private", "quiet", "your agents"} {
+			if slices.Contains(t, m) {
+				it.Mark = m
+				break
+			}
+		}
+		return it
+	}
+	rooms, err := st.Rooms(ctx)
+	if err != nil {
+		return b, err
+	}
+	g := sideGroup{Title: "Rooms"}
+	for _, c := range rooms {
+		ok, err := s.canSee(ctx, v, c)
+		if err != nil {
+			return b, err
+		}
+		if ok {
+			g.Items = append(g.Items, item(c, tags(c)))
+		}
+	}
+	// Archived rooms go last.
+	slices.SortStableFunc(g.Items, func(a, b sideItem) int {
+		switch {
+		case a.Dim == b.Dim:
+			return 0
+		case a.Dim:
+			return 1
+		}
+		return -1
+	})
+	b.Side = append(b.Side, g)
+	ds, err := st.DirectConversationsOf(ctx, v.person.ID)
+	if err != nil {
+		return b, err
+	}
+	g = sideGroup{Title: "Direct"}
+	for _, d := range ds {
+		var t []string
+		if !participant(d, v.Handle, v.person.ID) {
+			t = append(t, "your agents")
+		}
+		g.Items = append(g.Items, item(d, t))
+	}
+	b.Side = append(b.Side, g)
+	return b, nil
 }
 
 func (s *Server) render(w http.ResponseWriter, tmpl string, data any) {
@@ -119,12 +259,22 @@ func (s *Server) render(w http.ResponseWriter, tmpl string, data any) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+	w.Header().Set("Content-Security-Policy", pagePolicy)
 	w.Write(buf.Bytes())
 }
 
-// back redirects after a form, with an error to show if there is one.
+// back redirects after a form, with an error to show if there is one. The
+// page's script, which posts without leaving the page, gets 204, or 422 and
+// the error.
 func back(w http.ResponseWriter, r *http.Request, to string, err error) {
+	if r.Header.Get("X-Yap-Fetch") == "1" {
+		if err != nil {
+			http.Error(w, shown(err), http.StatusUnprocessableEntity)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if err != nil {
 		sep := "?"
 		if strings.Contains(to, "?") {
@@ -153,22 +303,55 @@ func (s *Server) canSee(ctx context.Context, v *viewer, c store.Conversation) (b
 
 var mentionRE = regexp.MustCompile(`(^|[^A-Za-z0-9_@-])@([A-Za-z0-9][A-Za-z0-9_-]*)`)
 
-// rich escapes message text and highlights mentions.
-func rich(text string) template.HTML {
+// rich escapes message text and highlights mentions, those of me most.
+func rich(text, me string) template.HTML {
 	esc := template.HTMLEscapeString(text)
-	return template.HTML(mentionRE.ReplaceAllString(esc, `$1<span class="mention">@$2</span>`))
+	return template.HTML(mentionRE.ReplaceAllStringFunc(esc, func(m string) string {
+		sub := mentionRE.FindStringSubmatch(m)
+		class := "mention"
+		if strings.EqualFold(sub[2], me) {
+			class = "mention me"
+		}
+		return sub[1] + `<span class="` + class + `">@` + sub[2] + `</span>`
+	}))
 }
 
 type msgView struct {
-	ID, ReplyTo int64
-	Author      string
-	When, Full  string
-	Text        template.HTML
+	ID, ReplyTo, Seq int64
+	Author           string
+	Owner            string // whose agent wrote it; empty when a person did
+	When, Full       string
+	Text             template.HTML
+	ForMe            bool // it mentions the viewer
 }
 
-func (s *Server) msgView(m store.Message) msgView {
-	return msgView{ID: m.ID, ReplyTo: m.ReplyTo, Author: m.Author, When: s.when(m.At),
-		Full: m.At.UTC().Format(time.RFC3339), Text: rich(m.Text)}
+// msgViews shows messages to a viewer. It looks up who wrote them once per
+// person.
+type msgViews struct {
+	s      *Server
+	me     string
+	people map[string]string // person ID to handle
+}
+
+func (s *Server) msgViews(v *viewer) *msgViews {
+	return &msgViews{s: s, me: v.Handle, people: map[string]string{}}
+}
+
+func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
+	h, ok := mv.people[m.Person]
+	if !ok {
+		if p, err := mv.s.cfg.Store.Person(ctx, m.Person); err == nil {
+			h = p.Handle
+		}
+		mv.people[m.Person] = h
+	}
+	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, Seq: m.Seq, Author: m.Author, When: mv.s.when(m.At),
+		Full: m.At.UTC().Format(time.RFC3339), Text: rich(m.Text, mv.me),
+		ForMe: slices.Contains(name.Mentions(m.Text), mv.me)}
+	if h != "" && h != m.Author {
+		v.Owner = h
+	}
+	return v
 }
 
 func tags(c store.Conversation) []string {
@@ -195,24 +378,18 @@ func excerpt(s string, n int) string {
 
 func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 	ctx := r.Context()
-	st := s.cfg.Store
 	type noticeView struct{ Kind, Where, Href, Author, When, Excerpt string }
-	type roomView struct {
-		Name, Topic string
-		Tags        []string
-	}
-	type directView struct {
-		ID    int64
-		Label string
-		Tags  []string
+	b, err := s.page(r, v, "Overview", "Overview", 0)
+	if err != nil {
+		s.fail(w, err)
+		return
 	}
 	data := struct {
 		base
-		Notices []noticeView
-		Rooms   []roomView
-		Directs []directView
-	}{base: s.base(r, v, "Rooms")}
-	ns, err := st.PendingNotices(ctx, v.Handle, 50)
+		Notices        []noticeView
+		Rooms, Directs []sideItem
+	}{base: b, Rooms: b.Side[0].Items, Directs: b.Side[1].Items}
+	ns, err := s.cfg.Store.PendingNotices(ctx, v.Handle, 50)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -229,33 +406,6 @@ func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 		}
 		data.Notices = append(data.Notices, noticeView{Kind: kindLabel(n.Kind), Where: label(conv),
 			Href: convHref(conv) + "#m" + strconv.FormatInt(n.ID, 10), Author: n.Author, When: s.when(n.At), Excerpt: excerpt(n.Text, 120)})
-	}
-	rooms, err := st.Rooms(ctx)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	for _, c := range rooms {
-		ok, err := s.canSee(ctx, v, c)
-		if err != nil {
-			s.fail(w, err)
-			return
-		}
-		if ok {
-			data.Rooms = append(data.Rooms, roomView{Name: c.Name, Topic: c.Topic, Tags: tags(c)})
-		}
-	}
-	ds, err := st.DirectConversationsOf(ctx, v.person.ID)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	for _, d := range ds {
-		var t []string
-		if !participant(d, v.Handle, v.person.ID) {
-			t = append(t, "your agents")
-		}
-		data.Directs = append(data.Directs, directView{ID: d.ID, Label: label(d), Tags: t})
 	}
 	s.render(w, "home", data)
 }
@@ -285,7 +435,7 @@ type convPage struct {
 	base
 	Label, Name, Topic string
 	Tags               []string
-	ConvID, Last       int64
+	ConvID, Last, Seq  int64
 	Older              int64
 	Msgs               []msgView
 	CanPost            bool
@@ -306,16 +456,25 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 		s.fail(w, err)
 		return
 	}
-	p := convPage{base: s.base(r, v, label(c)), Label: label(c), Name: c.Name, Topic: c.Topic, Tags: tags(c),
-		ConvID: c.ID, PostURL: convHref(c) + "/post", Quiet: c.Quiet, Archived: c.Archived, Live: before == 0}
+	b, err := s.page(r, v, label(c), label(c), c.ID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	p := convPage{base: b, Label: label(c), Name: c.Name, Topic: c.Topic, Tags: tags(c),
+		ConvID: c.ID, Seq: c.LastSeq, PostURL: convHref(c) + "/post", Quiet: c.Quiet, Archived: c.Archived, Live: before == 0}
+	mv := s.msgViews(v)
 	for _, m := range msgs {
-		p.Msgs = append(p.Msgs, s.msgView(m))
+		p.Msgs = append(p.Msgs, mv.of(ctx, m))
 		p.Last = m.ID
 	}
 	if len(msgs) == 100 {
 		p.Older = msgs[0].ID
 	}
-	if before != 0 {
+	if before == 0 {
+		// The stream goes on from the last message shown.
+		p.Stream = fmt.Sprintf("/events?c=%d&after=%d", c.ID, p.Last)
+	} else {
 		p.Last = 0
 	}
 	readable, err := s.canRead(ctx, v.person, c)
@@ -522,7 +681,11 @@ func (s *Server) xNames(w http.ResponseWriter, r *http.Request, v *viewer) {
 		base
 		Mine []mine
 		All  []other
-	}{base: s.base(r, v, "Names")}
+	}{}
+	if data.base, err = s.page(r, v, "Names", "Names", 0); err != nil {
+		s.fail(w, err)
+		return
+	}
 	people := map[string]store.Person{}
 	for _, n := range all {
 		if n.Owner == v.person.ID {
@@ -567,10 +730,15 @@ func (s *Server) xRelease(w http.ResponseWriter, r *http.Request, v *viewer) {
 func (s *Server) xPolicy(w http.ResponseWriter, r *http.Request, v *viewer) {
 	pol := s.cfg.Policy.Current()
 	refused, at := s.cfg.Policy.LastError()
+	b, err := s.page(r, v, "Policy", "Policy", 0)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	data := struct {
 		base
 		Source, Digest, Since, Refused, RefusedAt, Raw string
-	}{base: s.base(r, v, "Policy"), Source: pol.Source, Refused: refused, Raw: string(pol.Raw)}
+	}{base: b, Source: pol.Source, Refused: refused, Raw: string(pol.Raw)}
 	if pol.Digest != "" {
 		data.Digest = pol.Digest[:12]
 	}
@@ -581,19 +749,20 @@ func (s *Server) xPolicy(w http.ResponseWriter, r *http.Request, v *viewer) {
 	s.render(w, "policy", data)
 }
 
-// xEvents streams new messages of one conversation as Server-Sent Events.
-// A reconnecting browser resumes after the last ID it saw.
+// xEvents streams Server-Sent Events: the new messages of conversation c,
+// if c is given, and for the side pane, which of the conversations the
+// viewer may see have new messages. A reconnecting browser resumes after the
+// last message ID it saw. Each new message costs one query for the messages
+// after the last one sent, never the whole history.
 func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	ctx := r.Context()
-	id, _ := strconv.ParseInt(r.URL.Query().Get("c"), 10, 64)
-	c, err := s.cfg.Store.Conversation(ctx, id)
-	if err != nil {
-		http.Error(w, "no such conversation", http.StatusNotFound)
-		return
-	}
-	if ok, err := s.canSee(ctx, v, c); err != nil || !ok {
-		http.Error(w, "not yours to see", http.StatusForbidden)
-		return
+	var c store.Conversation
+	if id, _ := strconv.ParseInt(r.URL.Query().Get("c"), 10, 64); id != 0 {
+		var err error
+		if c, err = s.visible(ctx, v, id); err != nil {
+			s.streamError(w, err)
+			return
+		}
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	if last, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64); err == nil {
@@ -607,15 +776,16 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, ": yap\n\n")
+	mv := s.msgViews(v)
 	send := func() error {
-		for {
+		for c.ID != 0 {
 			msgs, err := s.cfg.Store.Messages(ctx, c.ID, after, 0, 100, false)
 			if err != nil {
 				return err
 			}
 			for _, m := range msgs {
 				var buf bytes.Buffer
-				if err := pages.ExecuteTemplate(&buf, "msg", s.msgView(m)); err != nil {
+				if err := pages.ExecuteTemplate(&buf, "msg", mv.of(ctx, m)); err != nil {
 					return err
 				}
 				fmt.Fprintf(w, "id: %d\nevent: message\n", m.ID)
@@ -625,13 +795,29 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 				fmt.Fprint(w, "\n")
 				after = m.ID
 			}
-			if err := rc.Flush(); err != nil {
-				return err
-			}
 			if len(msgs) < 100 {
-				return nil
+				break
 			}
 		}
+		return rc.Flush()
+	}
+	// seen caches which conversations the viewer may see, for activity. It
+	// is emptied with every heartbeat, so that a change of membership shows
+	// within half a minute.
+	seen := map[int64]bool{}
+	activity := func(ev store.Event) error {
+		ok, known := seen[ev.Conv]
+		if !known {
+			_, err := s.visible(ctx, v, ev.Conv)
+			ok = err == nil
+			seen[ev.Conv] = ok
+		}
+		if !ok {
+			return nil
+		}
+		// No id: the browser's place in the message stream stays.
+		fmt.Fprintf(w, "event: activity\ndata: %d %d\n\n", ev.Conv, ev.Seq)
+		return rc.Flush()
 	}
 	if send() != nil {
 		return
@@ -639,20 +825,101 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	tick := time.NewTicker(heartbeat)
 	defer tick.Stop()
 	for {
+		var err error
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			clear(seen)
 			fmt.Fprint(w, ": ping\n\n")
-			if rc.Flush() != nil {
-				return
-			}
+			err = rc.Flush()
 		case ev := <-events:
-			if (ev.Kind == store.EvMessage && ev.Conv == c.ID) || ev.Kind == store.EvResync {
-				if send() != nil {
-					return
+			switch {
+			case ev.Kind == store.EvResync:
+				err = send()
+			case ev.Kind == store.EvMessage:
+				if ev.Conv == c.ID {
+					err = send()
+				}
+				if err == nil {
+					err = activity(ev)
 				}
 			}
 		}
+		if err != nil {
+			return
+		}
 	}
+}
+
+// visible returns conversation id if the viewer may see it. The error is a
+// userError if not.
+func (s *Server) visible(ctx context.Context, v *viewer, id int64) (store.Conversation, error) {
+	c, err := s.cfg.Store.Conversation(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return c, bad("there is no such conversation")
+	}
+	if err != nil {
+		return c, err
+	}
+	ok, err := s.canSee(ctx, v, c)
+	if err != nil {
+		return c, err
+	}
+	if !ok {
+		return c, bad("that conversation is not yours to see")
+	}
+	return c, nil
+}
+
+func (s *Server) streamError(w http.ResponseWriter, err error) {
+	var ue *userError
+	if errors.As(err, &ue) {
+		http.Error(w, ue.msg, http.StatusNotFound)
+		return
+	}
+	s.log.Error("explorer", "err", err)
+	http.Error(w, "storage problem", http.StatusServiceUnavailable)
+}
+
+// olderPage is how many earlier messages /older returns at a time.
+const olderPage = 50
+
+// xOlder returns the messages of conversation c before message ID before, as
+// HTML to put in the page, olderPage at most. X-Yap-More says whether there
+// are earlier ones still.
+func (s *Server) xOlder(w http.ResponseWriter, r *http.Request, v *viewer) {
+	ctx := r.Context()
+	id, _ := strconv.ParseInt(r.URL.Query().Get("c"), 10, 64)
+	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	if before <= 0 {
+		http.Error(w, "before: want a message ID", http.StatusBadRequest)
+		return
+	}
+	c, err := s.visible(ctx, v, id)
+	if err != nil {
+		s.streamError(w, err)
+		return
+	}
+	msgs, err := s.cfg.Store.Messages(ctx, c.ID, 0, before, olderPage, true)
+	if err != nil {
+		s.streamError(w, err)
+		return
+	}
+	var buf bytes.Buffer
+	mv := s.msgViews(v)
+	for _, m := range msgs {
+		if err := pages.ExecuteTemplate(&buf, "msg", mv.of(ctx, m)); err != nil {
+			s.streamError(w, err)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", pagePolicy)
+	more := "0"
+	if len(msgs) == olderPage {
+		more = "1"
+	}
+	w.Header().Set("X-Yap-More", more)
+	w.Write(buf.Bytes())
 }

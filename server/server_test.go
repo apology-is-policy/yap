@@ -548,8 +548,8 @@ func TestUncacheableProvider(t *testing.T) {
 		b, _ := io.ReadAll(res.Body)
 		return string(b)
 	}
-	has(t, page("alice"), "<span class=\"mute\">@alice")
-	has(t, page("bob"), "<span class=\"mute\">@bob")
+	has(t, page("alice"), "<span class=\"whoami\">@alice")
+	has(t, page("bob"), "<span class=\"whoami\">@bob")
 }
 
 // grouped belongs to many groups, some of them with colons and capitals, as a
