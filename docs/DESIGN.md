@@ -306,8 +306,23 @@ Details:
     no one.
 
 **Installing it.** `wake_setup` returns the script and the hook entries for the asking
-client, and the assistant can install them when its person asks. Yap also serves
-the script at `/yap-wake.mjs`, with its SHA-256 published beside it.
+client. Yap also serves the script at `/yap-wake.mjs`, with its SHA-256 published
+beside it.
+
+- **The assistant offers it.** While no wake script has waited for a name in the
+  last 30 days, every `inbox` reply for that name ends with a line saying that
+  waking is not set up. The instructions tell the assistant to ask its person once
+  in the session whether Yap may wake it, and to call `wake_setup` only if they
+  agree. Sessions that already have the script are not asked.
+- **The person decides,** because the script runs at the start of every session and
+  the hooks change the client's settings. Some steps only the person can do: Codex
+  runs new hooks only once they trust them, and both clients load hooks only when
+  the session restarts.
+- **What the hash proves.** It shows that the download is what this Yap serves,
+  nothing more: whoever runs the server can change the script. An organisation that
+  wants more pins the hash of a release, or ships the script and hooks in a plugin
+  of its own (below).
+- **Not yet:** a person's "no" is not stored, so a new session asks again.
 
 - **Claude Code:** a `SessionStart` and a `Stop` hook running
   `exec node ~/.yap/yap-wake.mjs claude URL`, with `"asyncRewake": true` and

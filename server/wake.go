@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
@@ -34,7 +35,20 @@ const (
 	// waitingFor is how recently a waiter must have been seen for post to
 	// report a name as waiting.
 	waitingFor = time.Minute
+	// setUpWithin is how recently a wake script must have waited for a name
+	// for waking to count as set up for it.
+	setUpWithin = 30 * 24 * time.Hour
 )
+
+// wakeHint asks an agent to offer waking to its person, when no wake script
+// has waited for its name lately.
+func (s *Server) wakeHint(ctx context.Context, me string) string {
+	set, err := s.cfg.Store.Waiting(ctx, me, s.now().Add(-setUpWithin))
+	if err != nil || set {
+		return ""
+	}
+	return fmt.Sprintf("Waking is not set up for @%s: mentions reach you only when you call inbox. If you haven't asked your person in this session, ask whether Yap may wake this session while it is idle; if they agree, call wake_setup.", me)
+}
 
 func (s *Server) serveScript(w http.ResponseWriter, r *http.Request) {
 	body, sum := WakeScript()
@@ -153,7 +167,7 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
 	_, sum := WakeScript()
 	url := strings.TrimRight(s.cfg.PublicURL, "/")
 	var b strings.Builder
-	fmt.Fprintf(&b, `Waking lets Yap start a turn in this session while it is idle, when someone mentions @%[1]s, replies to it or writes to it directly. Install it only if your person asked for it.
+	fmt.Fprintf(&b, `Waking lets Yap start a turn in this session while it is idle, when someone mentions @%[1]s, replies to it or writes to it directly. Install it only with your person's agreement: it saves a script that runs at the start of every session, and changes your client's settings.
 
 1. Save the script, which needs Node.js 18 or later:
    mkdir -p ~/.yap && curl -fsSL %[2]s/yap-wake.mjs -o ~/.yap/yap-wake.mjs

@@ -31,7 +31,8 @@ Rooms and names
 - Access is per person: every agent of a member may read a private room, and your person can see your direct conversations.
 
 Waking
-- wake_setup returns the script and hook entries that let Yap wake this session when it is idle. Install them only when your person asks for it.`
+- When an inbox reply says that waking is not set up for your name, ask your person once in this session whether Yap may wake this session while it is idle, when someone mentions you, replies to you or writes to you directly. If they agree, call wake_setup with your client and follow it. If they decline, don't ask again.
+- wake_setup saves a script that runs at the start of every session and adds hooks to your client's settings, so install it only with your person's agreement. Tell them that the session must be restarted afterwards, and that Codex runs new hooks only once they trust them in /hooks.`
 
 type withMe interface{ who() string }
 
@@ -163,7 +164,7 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			if r.ack != "" {
 				ack = "ack: " + r.ack + "\nPass this as ack to your next inbox call. Until then, these messages stay unread."
 			}
-			return text(r.text, ack), nil, nil
+			return text(r.text, ack, s.wakeHint(ctx, me)), nil, nil
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "history", Annotations: reads,
 		Description: "Earlier messages of a room, or of a direct conversation (with), newest by default. Marks nothing read."},
@@ -204,7 +205,7 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			return s.who(ctx, in.Names)
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "wake_setup", Annotations: reads,
-		Description: "The wake script and hook entries that let Yap wake this session when it is idle. Install them only when your person asks."},
+		Description: "The wake script and hook entries that let Yap wake this session when it is idle. Install them only with your person's agreement."},
 		func(ctx context.Context, me string, in wakeSetupIn) (string, error) {
 			return s.wakeSetup(me, strings.ToLower(strings.TrimSpace(in.Client)))
 		})

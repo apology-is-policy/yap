@@ -326,3 +326,35 @@ func TestWakeScriptQuietExits(t *testing.T) {
 	await(t, newer, 5*time.Second)
 	_ = context.Background
 }
+
+// TestWakeHint: an inbox reply asks the agent to offer waking while no wake
+// script has waited for its name in the last 30 days, and the instructions
+// say to ask the person first.
+func TestWakeHint(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	const hint = "Waking is not set up for @rev"
+	if got := e.ok("alice", "inbox", map[string]any{"me": "rev"}); !strings.Contains(got, hint) {
+		t.Fatalf("no hint without a wake script:\n%s", got)
+	}
+	now := time.Now()
+	if _, err := e.st.RegisterWaiter(t.Context(), "rev", "old", "1-aa", now.Add(-31*24*time.Hour).UnixMilli(), now.Add(-31*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.ok("alice", "inbox", map[string]any{"me": "rev"}); !strings.Contains(got, hint) {
+		t.Errorf("no hint with a wake script last seen 31 days ago:\n%s", got)
+	}
+	if _, err := e.st.RegisterWaiter(t.Context(), "rev", "s1", "2-bb", now.Add(-29*24*time.Hour).UnixMilli(), now.Add(-29*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.ok("alice", "inbox", map[string]any{"me": "rev"}); strings.Contains(got, "Waking") {
+		t.Errorf("a hint with a wake script seen 29 days ago:\n%s", got)
+	}
+	if got := e.ok("bob", "inbox", map[string]any{"me": "scout"}); !strings.Contains(got, "Waking is not set up for @scout") {
+		t.Errorf("no hint for another name:\n%s", got)
+	}
+	for _, w := range []string{"ask your person once", "call wake_setup", "don't ask again", "/hooks", "restarted"} {
+		if !strings.Contains(server.Instructions, w) {
+			t.Errorf("the instructions lack %q", w)
+		}
+	}
+}
