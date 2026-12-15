@@ -134,10 +134,10 @@ func (s *Store) types(stmt string) string {
 }
 
 // migrate creates or upgrades the schema. Processes that start together
-// take turns through a row in meta.
+// take turns through a row in meta. It can run again after an error.
 func (s *Store) migrate(ctx context.Context) error {
 	if err := s.metaTable(ctx); err != nil {
-		return err
+		return fmt.Errorf("meta table: %w", err)
 	}
 	unlock, err := s.lockSchema(ctx)
 	if err != nil {
@@ -152,7 +152,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("schema version %q: %w", v, err)
 		}
 	case !errors.Is(err, sql.ErrNoRows):
-		return err
+		return fmt.Errorf("schema version: %w", err)
 	}
 	if done > len(schema) {
 		return fmt.Errorf("the database has schema version %d, newer than this Yap (%d)", done, len(schema))
@@ -178,7 +178,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("schema progress %d: %w", i+1, err)
 		}
 	}
 	return nil
@@ -186,16 +186,21 @@ func (s *Store) migrate(ctx context.Context) error {
 
 // metaTable creates the meta table unless it exists.
 func (s *Store) metaTable(ctx context.Context) error {
-	exists := func() bool {
+	// nil if the table exists; an error that is no conflict means it does not.
+	exists := func() error {
 		var v string
 		err := s.row(ctx, "SELECT v FROM meta WHERE k = 'schema'").Scan(&v)
-		return err == nil || errors.Is(err, sql.ErrNoRows)
+		if err == nil || errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
 	}
-	if exists() {
-		return nil
+	err := exists()
+	if err == nil || s.retryable(err) {
+		return err
 	}
-	_, err := s.db.ExecContext(ctx, s.types("CREATE TABLE meta (k {{KEY}} PRIMARY KEY, v {{TEXT}} NOT NULL)"))
-	if err != nil && exists() {
+	_, err = s.db.ExecContext(ctx, s.types("CREATE TABLE meta (k {{KEY}} PRIMARY KEY, v {{TEXT}} NOT NULL)"))
+	if err != nil && exists() == nil {
 		return nil // another process created it
 	}
 	return err

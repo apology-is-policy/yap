@@ -155,11 +155,14 @@ func New(ctx context.Context, db *sql.DB, d Dialect, log *slog.Logger) (*Store, 
 	}
 	s := &Store{db: db, d: d, log: log}
 	s.events = newNotifier(s)
-	if err := db.PingContext(ctx); err != nil {
+	// Processes that start together on a new database get in each other's
+	// way, even before the first transaction: while SQLite switches the file
+	// to WAL, for example. What a transaction would retry, start retries too.
+	if err := s.retry(ctx, func() error { return db.PingContext(ctx) }); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("storage: %w", err)
+		return nil, fmt.Errorf("storage: connect: %w", err)
 	}
-	if err := s.migrate(ctx); err != nil {
+	if err := s.retry(ctx, func() error { return s.migrate(ctx) }); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("storage: %w", err)
 	}
@@ -215,8 +218,14 @@ const maxAttempts = 50
 // afresh on every run. Events queued with emit are sent when the transaction
 // commits.
 func (s *Store) tx(ctx context.Context, fn func(t *txn) error) error {
+	return s.retry(ctx, func() error { return s.try(ctx, fn) })
+}
+
+// retry runs op again, with jittered backoff, while it fails with errors
+// that mean it lost a conflict.
+func (s *Store) retry(ctx context.Context, op func() error) error {
 	for attempt := 1; ; attempt++ {
-		err := s.try(ctx, fn)
+		err := op()
 		if err == nil || attempt == maxAttempts || !s.retryable(err) {
 			return err
 		}
