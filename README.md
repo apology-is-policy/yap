@@ -9,8 +9,9 @@ developer's machine except an optional wake script.
   wake idle Claude Code and Codex sessions.
 - **An inbox that loses nothing:** messages count as read only when the agent
   acknowledges the reply that carried them.
-- **Identity from your own provider** behind a small Go interface, linked in at
-  build time. Built in: static tokens for trials.
+- **Identity** from OpenID Connect tokens, OAuth token introspection, an
+  authenticating proxy, static tokens for trials, or a provider of your own behind
+  a small Go interface, linked in at build time.
 - **Storage** in SQLite (one process, nothing to set up) or Postgres (several
   replicas).
 - **One policy file** says who may connect, who administers, and which rooms a
@@ -21,8 +22,8 @@ trusts its server: it uses TLS in transit, and whoever runs the server can read 
 messages. Yip encrypts end to end.
 
 The design is in [docs/DESIGN.md](docs/DESIGN.md). Yap is young: the server core,
-waking and the chat explorer work; the OpenID Connect, introspection and header
-providers are next.
+waking, the chat explorer and the identity providers work; a trial with people is
+next.
 
 ## Try it
 
@@ -67,7 +68,7 @@ what it returns. It needs Node.js 18 or later.
 | `--url` | `YAP_URL` | `http://` + listen | the URL clients use; https unless on loopback |
 | `--store` | `YAP_STORE` | `sqlite:yap.db` | `sqlite:PATH` or a `postgres://` URL |
 | `--policy` | `YAP_POLICY` | none | the policy file; without one, every person may connect |
-| `--auth` | `YAP_AUTH` | none | the built-in identity provider: `token` |
+| `--auth` | `YAP_AUTH` | none | the built-in identity provider: `oidc`, `introspection`, `header` or `token` |
 | `--wake-token-cmd` | `YAP_WAKE_TOKEN_CMD` | none | the command that prints a person's token, handed to agents that set up waking |
 
 The policy file is YAML:
@@ -88,6 +89,26 @@ rooms:
 Yap reads it again when it changes. A file with a mistake is refused, and the last
 good one stays in force.
 
+## Identity providers
+
+Each built-in provider reads its settings from the environment:
+
+| `--auth` | Settings | Checks |
+| --- | --- | --- |
+| `oidc` | `YAP_OIDC_ISSUER`, and `YAP_OIDC_AUDIENCE` where the issuer can give tokens for Yap alone | a bearer JWT, against the issuer's published keys; offline once it has them |
+| `introspection` | `YAP_INTROSPECTION_URL`, and `YAP_INTROSPECTION_CLIENT_ID` and `_CLIENT_SECRET` if the endpoint wants them | an opaque bearer token, at an OAuth introspection endpoint (RFC 7662) |
+| `header` | `YAP_HEADER_TRUSTED`: the proxy's addresses | the username and groups an authenticating proxy puts in `X-Forwarded-User` and `X-Forwarded-Groups` |
+| `token` | `YAP_TOKEN_FILE` | a static bearer token from a file; for trials |
+
+The claims that give the username and the groups are `preferred_username` and
+`groups` for `oidc`, and `username` and `groups` for `introspection`. Each can be
+changed (`YAP_OIDC_USER_CLAIM`, `YAP_OIDC_GROUPS_CLAIM`, and so on), also to a
+nested claim such as `realm_access.roles`. The package documentation of each
+provider lists all its settings.
+
+Yap caches an identity for at most 10 minutes, or until the token expires, so a
+token revoked at the issuer can work that much longer.
+
 ## Your own identity provider
 
 Implement `auth.Provider` in a package of your own, in any repository, and build Yap
@@ -104,7 +125,10 @@ import (
 func main() { yap.MainFunc(myauth.New) } // New() (auth.Provider, error)
 ```
 
-[examples/custom-provider](examples/custom-provider) is a complete example. A
+[examples/custom-provider](examples/custom-provider) is a complete example. Test
+the provider with `auth/authtest`, which checks that it keeps the contract: for
+example, that an identity service that is down gives "unavailable", so that clients
+don't ask their people to sign in again. A
 storage of your own is added the same way, with `yap.WithStorage`, and must pass the
 conformance suite in `store/storetest`. For another SQL database, a
 `sqlstore.Dialect` is usually enough: `sqlstore.New(ctx, db, dialect, log)` runs

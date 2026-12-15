@@ -249,6 +249,11 @@ func (s *Server) identify(r *http.Request) (*caller, error) {
 	id, err := s.cfg.Auth.Authenticate(r.Context(), r)
 	if err != nil {
 		if errors.Is(err, auth.ErrUnauthenticated) {
+			// A reason, such as a token for another audience, helps whoever
+			// sets the provider up. A missing credential is not worth a line.
+			if err != auth.ErrUnauthenticated {
+				s.log.Info("credential refused", "reason", err.Error())
+			}
 			return nil, auth.ErrUnauthenticated
 		}
 		return nil, fmt.Errorf("%w: %v", auth.ErrUnavailable, err)

@@ -126,16 +126,9 @@ func (p *Provider) Authenticate(_ context.Context, r *http.Request) (auth.Identi
 	return id, nil
 }
 
-// Bearer returns the bearer token of a request's Authorization header.
-func Bearer(r *http.Request) (string, bool) {
-	h := r.Header.Get("Authorization")
-	scheme, tok, ok := strings.Cut(h, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	tok = strings.TrimSpace(tok)
-	return tok, tok != ""
-}
+// Bearer returns the bearer token of a request's Authorization header. It is
+// [auth.Bearer].
+func Bearer(r *http.Request) (string, bool) { return auth.Bearer(r) }
 
 var loginPage = template.Must(template.New("login").Parse(`<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">

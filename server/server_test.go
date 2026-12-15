@@ -666,6 +666,50 @@ func TestRequestLog(t *testing.T) {
 	}
 }
 
+// reasoned refuses every credential, with a reason when the request asks
+// for one.
+type reasoned struct{}
+
+func (reasoned) Authenticate(_ context.Context, r *http.Request) (auth.Identity, error) {
+	if why := r.Header.Get("X-Test-Reason"); why != "" {
+		return auth.Identity{}, fmt.Errorf("%w: %s", auth.ErrUnauthenticated, why)
+	}
+	return auth.Identity{}, auth.ErrUnauthenticated
+}
+
+// TestRefusalReason: the log says why a provider refused a credential, so
+// that whoever sets it up sees a wrong audience; a missing credential is not
+// worth a line.
+func TestRefusalReason(t *testing.T) {
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(t.TempDir(), "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var logs syncBuffer
+	e := newEnvWith(t, st, reasoned{}, basePolicy, func(c *server.Config) {
+		c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	})
+	for _, why := range []string{"", `the token is not for "yap"`} {
+		req, _ := http.NewRequest("POST", e.url+"/mcp", strings.NewReader("{}"))
+		if why != "" {
+			req.Header.Set("X-Test-Reason", why)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status %d; want 401", res.StatusCode)
+		}
+	}
+	has(t, logs.String(), `msg="credential refused" reason="missing or invalid credential: the token is not for \"yap\""`)
+	if n := strings.Count(logs.String(), "credential refused"); n != 1 {
+		t.Errorf("%d refusals logged; want 1, for the one with a reason:\n%s", n, logs.String())
+	}
+}
+
 // Clients see that Yap's tools stay in Yap and delete nothing.
 func TestToolAnnotations(t *testing.T) {
 	e := newEnv(t, basePolicy)

@@ -1,6 +1,6 @@
 # Yap design
 
-**Status:** approved 15 December 2026. Phases 1 to 3 of the plan are built; this
+**Status:** approved 15 December 2026. Phases 1 to 5 of the plan are built; this
 document describes the code as it is, and the plan below what is still to come.
 
 ## What Yap is
@@ -466,6 +466,48 @@ type Uncacheable interface {
 | `header` | An identity header set by an authenticating reverse proxy, accepted only from configured addresses. |
 | `token` | A file of static tokens, for trials and tests. A browser signs in by pasting its token into a form; it is kept in a cookie. |
 
+Each reads its settings from environment variables with its own prefix, such as
+`YAP_OIDC_ISSUER`; its package documentation lists them. Every identity they give
+counts as a person.
+
+- **`oidc`** uses only the standard library.
+  - It accepts the RS, PS and ES algorithms and EdDSA. It never accepts `none` or
+    HMAC, so a token signed with the issuer's public key as a secret is refused.
+  - It checks the issuer exactly, the expiry, `nbf` with a minute's leeway, and the
+    audience when `YAP_OIDC_AUDIENCE` is set. A token with a `crit` header is
+    refused.
+  - Keys come from the issuer's `/.well-known/openid-configuration`, or from
+    `YAP_OIDC_JWKS_URL`. They are fetched at the first token, not at start, so Yap
+    starts while the issuer is down.
+  - A key is used only for the algorithms it fits, and not if it is marked for
+    encryption or pinned to another algorithm. RSA keys under 2048 bits are left out.
+  - A token naming an unknown key makes the provider fetch the keys again, at most
+    once in 10 seconds. The keys are also fetched again after an hour, so a withdrawn
+    key stops working. While the issuer is down, the keys it had keep working.
+  - With no keys yet and the issuer down, tokens are unavailable (503), not
+    refused.
+  - The ID is the `sub` claim, the username `preferred_username`, the groups
+    `groups`. Each can be another claim, or a dotted path into nested claims such
+    as `realm_access.roles`. A claim whose name holds dots, such as
+    `https://example.org/groups`, is found as it stands first.
+- **`introspection`** posts each token to the endpoint, with Yap's client ID and
+  secret in HTTP basic authentication if they are set.
+  - Only `"active": true` counts. The provider checks the expiry and the audience
+    itself too.
+  - Any answer but 200 is a problem of the service, not the token: a 401 from the
+    endpoint means that Yap's own client credentials are wrong.
+  - Yap caches each answer for at most 10 minutes, so a revoked token works at most
+    that much longer.
+- **`header`** trusts the headers only on connections from the addresses in
+  `YAP_HEADER_TRUSTED`.
+  - It refuses a prefix that trusts every address, and a request with no user
+    header or more than one.
+  - It is `Uncacheable`, since the identity is not in the Authorization header.
+  - The ID is `header:` and the username, so a renamed person is a new person.
+- **Browser sign-in** is built only into `token`. Behind `header`, the proxy signs
+  browsers in. With `oidc` or `introspection`, the explorer has no sign-in yet: it
+  answers 401.
+
 ### How the server uses a provider
 
 A provider is linked into the binary when it is built. There is no runtime plugin
@@ -515,12 +557,29 @@ At runtime the provider is one function call at the front of every request:
    see the credential.
 
 **Testing.** The package `auth/authtest` holds conformance tests that any provider
-can run in its own tests. They check:
-- a missing credential gives `ErrUnauthenticated`;
-- an unreachable identity service gives `ErrUnavailable`, never
-  `ErrUnauthenticated`;
-- `Expires` is honoured;
-- identities are lowercase and stable.
+runs in its own tests, with `authtest.Run(t, authtest.Harness{...})`. The harness
+gives a constructor and functions that add a valid credential and, optionally, an
+invalid one, an expired one, and a way to make the identity service unreachable.
+Each check gets a new provider, so that no check sees another's caches. The checks:
+- **Missing:** a request without a credential gives `ErrUnauthenticated`.
+- **Valid:** a valid credential gives an identity with an ID of at most 200 bytes,
+  a lowercase username and groups, and an expiry in the future or none.
+- **Stable:** the same credential gives the same ID and username again, also from a
+  new provider, as after a restart.
+- **Concurrent:** 16 calls at once all succeed; run with `-race` to make this
+  thorough.
+- **Cancelled:** a request whose context is cancelled does not give
+  `ErrUnauthenticated`, since the client went away and the credential may be good.
+- **Invalid** and **Expired:** the credential is refused with `ErrUnauthenticated`,
+  or gives an identity that has already expired.
+- **Unavailable:** with the identity service down, a valid credential gives an
+  error, and not `ErrUnauthenticated`.
+- **Offline,** if the harness says so: with the service down, a provider that has
+  accepted a valid credential still refuses the invalid and expired ones with
+  `ErrUnauthenticated`.
+
+The suite's own tests prove that each check fails for a provider with the fault it
+is for. The built-in providers and `examples/custom-provider` run it.
 
 Go's `plugin` package is not used, because it ties a plugin to the exact Go version
 and dependencies of the binary, and it doesn't work on Windows. A provider in
@@ -678,4 +737,6 @@ local daemon and the installers.
    colons, the wake token command from the server's configuration, and storage
    that needs only plain SQL, with a `Dialect` for other databases. **Built.**
 5. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
+   **Built.** Browser sign-in for `oidc` (an authorization-code flow with PKCE) is
+   still to come.
 6. A trial with two people and four agents.

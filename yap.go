@@ -38,6 +38,9 @@ import (
 	"time"
 
 	"github.com/apology-is-policy/yap/auth"
+	"github.com/apology-is-policy/yap/auth/header"
+	"github.com/apology-is-policy/yap/auth/introspection"
+	"github.com/apology-is-policy/yap/auth/oidc"
 	"github.com/apology-is-policy/yap/auth/token"
 	"github.com/apology-is-policy/yap/policy"
 	"github.com/apology-is-policy/yap/server"
@@ -132,7 +135,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, newProvid
 	authName := "built in"
 	if newProvider == nil {
 		authName = env("YAP_AUTH", "")
-		fs.StringVar(&authName, "auth", authName, "identity provider: token (YAP_AUTH)")
+		fs.StringVar(&authName, "auth", authName, "identity provider: "+builtins+"; each reads its settings from YAP_<NAME>_* (YAP_AUTH)")
 	}
 	fs.Usage = func() { fmt.Fprint(stderr, usage); fs.PrintDefaults() }
 	if err := fs.Parse(args); err != nil {
@@ -162,14 +165,31 @@ func version() string {
 	return "dev"
 }
 
+// builtins names the built-in identity providers.
+const builtins = "oidc, introspection, header and token"
+
 func builtinProvider(name string) (auth.Provider, error) {
 	switch name {
+	case "oidc":
+		return provider(oidc.FromEnv())
+	case "introspection":
+		return provider(introspection.FromEnv())
+	case "header":
+		return provider(header.FromEnv())
 	case "token":
-		return token.FromEnv()
+		return provider(token.FromEnv())
 	case "":
 		return nil, errors.New("choose one with --auth or YAP_AUTH")
 	}
-	return nil, fmt.Errorf("%q is not a built-in one; the built-in ones are: token", name)
+	return nil, fmt.Errorf("%q is not a built-in one; the built-in ones are %s", name, builtins)
+}
+
+// provider returns p as an auth.Provider, or nil with the error.
+func provider[P auth.Provider](p P, err error) (auth.Provider, error) {
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // checkPublicURL refuses plain HTTP except on loopback.

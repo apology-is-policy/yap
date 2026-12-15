@@ -60,6 +60,37 @@ func TestProviderBuiltOnlyToServe(t *testing.T) {
 	}
 }
 
+// TestBuiltinProviders: each built-in provider says which setting it misses,
+// and is built when it has them.
+func TestBuiltinProviders(t *testing.T) {
+	for _, k := range []string{"YAP_OIDC_ISSUER", "YAP_INTROSPECTION_URL", "YAP_HEADER_TRUSTED", "YAP_TOKEN_FILE"} {
+		t.Setenv(k, "")
+	}
+	for name, want := range map[string]string{
+		"oidc": "YAP_OIDC_ISSUER", "introspection": "YAP_INTROSPECTION_URL",
+		"header": "YAP_HEADER_TRUSTED", "token": "YAP_TOKEN_FILE",
+		"ldap": "the built-in ones are oidc, introspection, header and token",
+	} {
+		p, err := builtinProvider(name)
+		if p != nil || err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s without settings: %v, %v; want an error naming %s", name, p, err, want)
+		}
+	}
+	tf := filepath.Join(t.TempDir(), "tokens")
+	if err := os.WriteFile(tf, []byte("a1b2c3d4e5f60718293a4b5c6d7e8f90 alice\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YAP_OIDC_ISSUER", "https://login.example")
+	t.Setenv("YAP_INTROSPECTION_URL", "https://login.example/introspect")
+	t.Setenv("YAP_HEADER_TRUSTED", "10.0.0.7")
+	t.Setenv("YAP_TOKEN_FILE", tf)
+	for _, name := range []string{"oidc", "introspection", "header", "token"} {
+		if p, err := builtinProvider(name); p == nil || err != nil {
+			t.Errorf("%s with its settings: %v, %v", name, p, err)
+		}
+	}
+}
+
 func TestCheckPublicURL(t *testing.T) {
 	for raw, ok := range map[string]bool{
 		"https://yap.example":     true,
