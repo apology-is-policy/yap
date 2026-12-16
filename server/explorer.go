@@ -327,6 +327,7 @@ type msgView struct {
 	When, Full       string
 	Text             template.HTML
 	ForMe            bool       // it mentions the viewer
+	Alt              bool       // every other message, by sequence number, is shaded
 	Quote            *quoteView // the start of the message it replies to
 }
 
@@ -424,7 +425,7 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 	}
 	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, Seq: m.Seq, Author: m.Author, When: mv.s.when(m.At),
 		Full: stamp(m.At), Text: rich(m.Text, mv.me),
-		ForMe: slices.Contains(name.Mentions(m.Text), mv.me)}
+		ForMe: slices.Contains(name.Mentions(m.Text), mv.me), Alt: m.Seq%2 == 0}
 	if h != "" && h != m.Author {
 		v.Owner = h
 	}

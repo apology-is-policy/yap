@@ -539,6 +539,9 @@ func TestExplorerReplies(t *testing.T) {
 		// The long message's quote holds its start and links to the whole.
 		fmt.Sprintf(`<a class="qcut" href="#m%d">The whole message</a>`, long), `<button class="qmore js-only" type="button" aria-expanded="false" hidden>…</button>`)
 	hasNot(t, page, "<script>x")
+	// Every other message is shaded, by its place in the conversation.
+	has(t, page, fmt.Sprintf(`id="m%d" data-alt`, long))
+	hasNot(t, page, fmt.Sprintf(`id="m%d" data-alt`, plan))
 	if n := strings.Count(page, "the end"); n != 1 {
 		t.Errorf(`"the end" shows %d times; the quote should hold only the start`, n)
 	}

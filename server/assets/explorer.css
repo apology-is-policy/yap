@@ -28,6 +28,7 @@
   --code-bg: #090B0C;
   --code-body: #C5CAC6;
   --open-header: #151819;
+  --row-alt: #161A1B;
   --selection: #2C2C27;
   --success-tint: #222926;
   --error-tint: #2D2524;
@@ -66,6 +67,7 @@
   --code-bg: #E3E5DF;
   --code-body: #2F3733;
   --open-header: #EFEFE9;
+  --row-alt: #ECEDE6;
   --selection: #D8DBD7;
   --success-tint: #DDE3DB;
   --error-tint: #EADCD8;
@@ -391,14 +393,17 @@ html:not(.js) .js-only { display: none !important; }
 }
 .day::after { content: ''; flex: 1; height: 1px; background: var(--separator); }
 
-.msg { position: relative; padding: 6px 14px 7px 16px; }
+.msg { position: relative; padding: 7px 14px 8px 16px; }
+/* Every other message is shaded, by its sequence number, so that rows stay
+   apart and keep their shade as the window moves. */
+.msg[data-alt] { background: var(--row-alt); }
 .msg:hover { background: var(--hover); }
 .msg:target, .msg.flash { background: var(--amber-tint); }
 .msg.me { background: var(--amber-tint); }
 .msg.me:hover { background: var(--selection); }
 
 .mh { display: flex; align-items: baseline; gap: 9px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; }
-.who { color: var(--text); font-family: var(--mono); font-weight: 700; font-size: 12.5px; }
+.who { color: var(--text); font-family: var(--mono); font-weight: 700; font-size: 13.5px; letter-spacing: .01em; }
 .msg.person .who { color: var(--amber); }
 .own { color: var(--dim); }
 .mh time, .mid, .re { color: var(--dim); }
