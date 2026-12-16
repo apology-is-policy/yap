@@ -114,6 +114,22 @@
     };
     const dateOf = (m) => new Date(m.querySelector('time')?.getAttribute('datetime') || NaN);
 
+    // A reply quotes the start of the message it answers; a quote longer
+    // than its first lines gets … to open it.
+    const quotes = () => {
+      const fresh = [...box.querySelectorAll('.quote:not([data-q])')];
+      const long = fresh.map((q) => {
+        const b = q.querySelector('.qb');
+        return b.scrollHeight > b.clientHeight + 2;
+      });
+      fresh.forEach((q, i) => {
+        q.dataset.q = '1';
+        if (!long[i]) return;
+        q.classList.add('long');
+        q.querySelector('.qmore').hidden = false;
+      });
+    };
+
     // Times in the viewer's own zone, and a divider where the day changes.
     const decorate = () => {
       box.querySelectorAll('.day').forEach((x) => x.remove());
@@ -135,6 +151,7 @@
           last = d.toDateString();
         }
       }
+      quotes();
     };
 
     // keep runs fn, which changes the list, and keeps the message the viewer
@@ -298,6 +315,16 @@
       scroller.addEventListener('click', (e) => {
         if (e.target.closest('#older')) { e.preventDefault(); loadOlder(); }
       });
+      box.addEventListener('click', (e) => {
+        const b = e.target.closest('.qmore');
+        if (!b) return;
+        const open = b.closest('.quote').classList.toggle('open');
+        b.setAttribute('aria-expanded', String(open));
+        b.textContent = open ? 'Less' : '…';
+      });
+      // A link to a message, a quote's or a reply's, loads earlier pages
+      // until it is shown.
+      window.addEventListener('hashchange', () => { hunt = 0; findTarget(); });
       jump?.addEventListener('click', () => {
         if (!atLatest) { location.href = location.pathname; return; }
         pending = 0;

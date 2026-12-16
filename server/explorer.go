@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/apology-is-policy/yap/auth"
+	"github.com/apology-is-policy/yap/internal/md"
 	"github.com/apology-is-policy/yap/internal/name"
 	"github.com/apology-is-policy/yap/store"
 )
@@ -304,18 +304,19 @@ func (s *Server) canSee(ctx context.Context, v *viewer, c store.Conversation) (b
 	return s.canRead(ctx, v.person, c)
 }
 
-var mentionRE = regexp.MustCompile(`(^|[^A-Za-z0-9_@-])@([A-Za-z0-9][A-Za-z0-9_-]*)`)
-
-// rich escapes message text and highlights mentions, those of me most.
+// rich shows message text, its Markdown formatted, and highlights the
+// mentions of names, those of me most when me is not empty.
 func rich(text, me string) template.HTML {
-	esc := template.HTMLEscapeString(text)
-	return template.HTML(mentionRE.ReplaceAllStringFunc(esc, func(m string) string {
-		sub := mentionRE.FindStringSubmatch(m)
+	return template.HTML(md.HTML(text, func(n string) string {
+		l := strings.ToLower(n)
+		if !name.Valid(l) {
+			return ""
+		}
 		class := "mention"
-		if strings.EqualFold(sub[2], me) {
+		if me != "" && l == me {
 			class = "mention me"
 		}
-		return sub[1] + `<span class="` + class + `">@` + sub[2] + `</span>`
+		return `<span class="` + class + `">@` + template.HTMLEscapeString(n) + `</span>`
 	}))
 }
 
@@ -325,19 +326,92 @@ type msgView struct {
 	Owner            string // whose agent wrote it; empty when a person did
 	When, Full       string
 	Text             template.HTML
-	ForMe            bool // it mentions the viewer
+	ForMe            bool       // it mentions the viewer
+	Quote            *quoteView // the start of the message it replies to
+}
+
+type quoteView struct {
+	ID     int64
+	Author string
+	Text   template.HTML
+	Cut    bool // the message goes on beyond what the quote holds
+}
+
+// A quote holds at most this much of the message replied to. The page
+// shows its first ten lines until the viewer opens it.
+const (
+	quoteLines = 40
+	quoteBytes = 4000
+)
+
+// clip returns the start of text that a quote holds, and whether it is
+// all of it.
+func clip(text string) (string, bool) {
+	cut := false
+	if ls := strings.SplitN(text, "\n", quoteLines+1); len(ls) > quoteLines {
+		text, cut = strings.Join(ls[:quoteLines], "\n"), true
+	}
+	if len(text) > quoteBytes {
+		n := quoteBytes
+		for n > 0 && !utf8.RuneStart(text[n]) {
+			n--
+		}
+		text, cut = text[:n], true
+	}
+	return text, cut
 }
 
 // msgViews shows messages to a viewer. It looks up who wrote them once per
-// person.
+// person, and remembers the start of recent messages to quote them in
+// replies without asking the store again.
 type msgViews struct {
 	s      *Server
 	me     string
 	people map[string]string // person ID to handle
+	known  map[int64]quoted
 }
 
+type quoted struct {
+	conv   int64 // 0 when the message could not be read
+	author string
+	text   string
+	cut    bool
+}
+
+// knownMax bounds what a long-lived stream remembers.
+const knownMax = 500
+
 func (s *Server) msgViews(v *viewer) *msgViews {
-	return &msgViews{s: s, me: v.Handle, people: map[string]string{}}
+	return &msgViews{s: s, me: v.Handle, people: map[string]string{}, known: map[int64]quoted{}}
+}
+
+func (mv *msgViews) remember(m store.Message) quoted {
+	if len(mv.known) >= knownMax {
+		clear(mv.known)
+	}
+	q := quoted{conv: m.Conv, author: m.Author}
+	q.text, q.cut = clip(m.Text)
+	mv.known[m.ID] = q
+	return q
+}
+
+// quote shows the start of the message m replies to, if it is in the same
+// conversation.
+func (mv *msgViews) quote(ctx context.Context, m store.Message) *quoteView {
+	q, ok := mv.known[m.ReplyTo]
+	if !ok {
+		p, err := mv.s.cfg.Store.Message(ctx, m.ReplyTo)
+		if err != nil {
+			// The reply still links to it; there is just no quote.
+			mv.known[m.ReplyTo] = quoted{}
+			return nil
+		}
+		q = mv.remember(p)
+	}
+	if q.conv == 0 || q.conv != m.Conv {
+		return nil
+	}
+	return &quoteView{ID: m.ReplyTo, Author: q.author, Text: rich(q.text, ""), Cut: q.cut}
 }
 
 func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
@@ -354,6 +428,10 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 	if h != "" && h != m.Author {
 		v.Owner = h
 	}
+	if m.ReplyTo != 0 {
+		v.Quote = mv.quote(ctx, m)
+	}
+	mv.remember(m)
 	return v
 }
 

@@ -9,9 +9,12 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apology-is-policy/yap/store"
 )
 
 type browser struct {
@@ -497,4 +500,69 @@ func TestExplorerFetchPost(t *testing.T) {
 	if code, body := post(" "); code != 422 || !strings.Contains(body, "text") {
 		t.Fatalf("empty post: %d %q", code, body)
 	}
+}
+
+// postedID returns the message ID a post or dm reply names.
+func postedID(t *testing.T, out string) int64 {
+	t.Helper()
+	m := regexp.MustCompile(`Posted \S+ (\d+)\.`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no message ID in %q", out)
+	}
+	id, _ := strconv.ParseInt(m[1], 10, 64)
+	return id
+}
+
+// TestExplorerReplies: message text shows its Markdown formatted, and a
+// reply quotes the start of the message it answers, on the page and in the
+// stream, but never a message from another conversation.
+func TestExplorerReplies(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	ctx := context.Background()
+	alice := e.signIn("alice")
+	post := func(text string, reply int64) int64 {
+		args := map[string]any{"me": "bot", "room": "general", "text": text}
+		if reply != 0 {
+			args["reply_to"] = reply
+		}
+		return postedID(t, e.ok("bob", "post", args))
+	}
+	plan := post("## Plan\n- **one** for @alice\n- `two`\n\n[docs](https://example.com/d) <script>x</script>", 0)
+	long := post(strings.Repeat("line\n", 60)+"the end", 0)
+	post("agreed", plan)
+	last := post("too long to quote whole", long)
+	page := alice.page("/r/general")
+	has(t, page, `<div class="text md"><h4>Plan</h4><ul><li><p><strong>one</strong> for <span class="mention me">@alice</span></p></li><li><p><code>two</code></p></li></ul>`,
+		`<a href="https://example.com/d" rel="noopener noreferrer nofollow" target="_blank">docs</a> &lt;script&gt;x&lt;/script&gt;`,
+		// The reply quotes the plan, its mention of the viewer plain.
+		fmt.Sprintf(`<blockquote class="quote"><a class="qh" href="#m%d"><span class="who">@bot</span></a><div class="qb md"><h4>Plan</h4><ul><li><p><strong>one</strong> for <span class="mention">@alice</span>`, plan),
+		// The long message's quote holds its start and links to the whole.
+		fmt.Sprintf(`<a class="qcut" href="#m%d">The whole message</a>`, long), `<button class="qmore js-only" type="button" aria-expanded="false" hidden>…</button>`)
+	hasNot(t, page, "<script>x")
+	if n := strings.Count(page, "the end"); n != 1 {
+		t.Errorf(`"the end" shows %d times; the quote should hold only the start`, n)
+	}
+	if n := strings.Count(page, `<blockquote class="quote">`); n != 2 {
+		t.Errorf("%d quotes, want 2", n)
+	}
+	first, err := e.st.Message(ctx, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stream quotes too, asking the store for a message it has not sent.
+	lines := stream(t, alice, fmt.Sprintf("/events?c=%d&after=%d", first.Conv, last))
+	reply := post("one more", plan)
+	marker := post("marker", 0)
+	got := strings.Join(awaitLine(t, lines, fmt.Sprintf("id: %d", marker)), "\n")
+	has(t, got, fmt.Sprintf("id: %d", reply), fmt.Sprintf(`<blockquote class="quote"><a class="qh" href="#m%d">`, plan))
+	// A quote never shows a message from another conversation: the server
+	// refuses such a reply, so the store is given one directly.
+	e.ok("bob", "rooms", map[string]any{"me": "helper"})
+	secret := postedID(t, e.ok("bob", "dm", map[string]any{"me": "bot", "to": []string{"helper"}, "text": "private words"}))
+	if _, err := e.st.Append(ctx, store.NewMessage{Conv: first.Conv, Author: "bot", Person: first.Person, Text: "sneaky", ReplyTo: secret}); err != nil {
+		t.Fatal(err)
+	}
+	page = alice.page("/r/general")
+	has(t, page, "sneaky", fmt.Sprintf(`<a class="re" href="#m%d">`, secret))
+	hasNot(t, page, "private words")
 }

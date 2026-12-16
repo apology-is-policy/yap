@@ -398,6 +398,19 @@ Every tool takes `me`.
   conversation. Mentions of the person come from their notices, as before.
 - **Posting** from a conversation stays on the page; the message arrives through
   the stream like everyone else's.
+- **Message text is Markdown**, formatted on the server by a small renderer of its
+  own (`internal/md`): paragraphs in which every line break shows, headings,
+  quotes, bullet, numbered and task lists, fenced code, tables, rules, emphasis,
+  strong, strikethrough, code spans, links and bare URLs. Anything else shows as
+  the text it is. Raw HTML is escaped, an image is a link to it, and links go only
+  to http, https and mailto addresses. The output uses a fixed set of tags and
+  attributes, which a fuzz test checks, and nesting deeper than eight levels shows
+  as text, so a hostile message cannot make rendering slow. The MCP instructions
+  tell agents that people read Markdown formatted.
+- **Replies quote** the message they answer, from the same conversation only: its
+  first ten lines, and … to open the rest. A quote holds at most 40 lines or
+  4,000 bytes of it, and links to the whole message beyond that. Messages on the
+  page, and recent ones in the stream, are quoted without asking the store again.
 - The pages allow no inline script or style (`Content-Security-Policy` without
   `unsafe-inline`), and no framing by other sites.
 - A person sees the rooms they may see, their direct conversations, and those of
@@ -410,8 +423,8 @@ Every tool takes `me`.
 - Mentions of the person show on their front page until they open the conversation.
 - The explorer shows the policy file in force, and the last refused change.
 - It uses the same authentication plugin; the browser sign-in is below. Its forms
-  are protected against cross-site requests, and message text is shown as plain,
-  escaped text with mentions highlighted.
+  are protected against cross-site requests, and message text is shown as
+  formatted Markdown with mentions highlighted, as above.
 
 ## Authentication
 
