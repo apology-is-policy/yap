@@ -4,7 +4,9 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +45,13 @@ type Config struct {
 	// token, such as the identity system's own sign-in tool. wake_setup
 	// passes it on. Without it, agents are asked to find one.
 	WakeTokenCmd string
+	// RelayURL is where the other processes that serve this Yap reach this
+	// one, such as http://10.0.0.7:8080. It is needed only when several
+	// processes share the store: a file download that reaches one process
+	// is passed to the process that holds the sender's upload.
+	RelayURL string
+	// FileMax is the largest file Yap relays; DefaultFileMax if zero.
+	FileMax int64
 }
 
 // Server serves Yap.
@@ -54,6 +63,10 @@ type Server struct {
 	schemas *mcp.SchemaCache
 	mux     *http.ServeMux
 	events  store.Notifier
+	// instance names this process to the others, for file relays.
+	instance    string
+	relay       relays
+	relayClient *http.Client
 }
 
 // New returns a server.
@@ -68,7 +81,13 @@ func New(cfg Config) (*Server, error) {
 		ids:     newIdentityCache(10000),
 		schemas: mcp.NewSchemaCache(),
 		mux:     http.NewServeMux(),
+		relay:   relays{up: map[int64]*upload{}},
+		// No overall timeout: a relayed download lasts as long as the file.
+		relayClient: &http.Client{Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: fileMeet + 10*time.Second}},
 	}
+	b := make([]byte, 8)
+	rand.Read(b)
+	s.instance = hex.EncodeToString(b)
 	if s.log == nil {
 		s.log = slog.Default()
 	}
@@ -99,13 +118,18 @@ func New(cfg Config) (*Server, error) {
 		s.mux.Handle("/login/", http.NewCrossOriginProtection().Handler(l.LoginHandler()))
 	}
 	s.routeExplorer()
+	s.routeFiles()
 	return s, nil
 }
 
 // Handler returns the server's HTTP handler.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		// An upload of a file is as long as the file; the relay checks it
+		// against the size its sender declared.
+		if r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, "/files/") {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: 200}
 		start := s.now()
 		info := &requestInfo{}

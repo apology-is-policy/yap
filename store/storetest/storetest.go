@@ -63,6 +63,8 @@ func Run(t *testing.T, f Factory) {
 		{"ConcurrentClaim", testConcurrentClaim},
 		{"Events", testEvents},
 		{"Release", testRelease},
+		{"Files", testFiles},
+		{"ConcurrentFileUpdates", testConcurrentFileUpdates},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1249,5 +1251,102 @@ func testReplicas(t *testing.T, a, b store.Store) {
 	}
 	if !sort.IntsAreSorted(seqs) || len(seqs) != 61 || seqs[60] != 61 {
 		t.Fatalf("seqs across replicas: %v", seqs)
+	}
+}
+
+func offer(t *testing.T, s store.Store, to, name string, expires time.Time) store.File {
+	t.Helper()
+	return must(s.OfferFile(ctx(t), store.File{Conv: 7, From: "sender", Person: "p-alice", To: to, Name: name, Size: -1,
+		UpKey: "up-" + name, Created: t0, Expires: expires}))
+}
+
+func testFiles(t *testing.T, s store.Store) {
+	f := offer(t, s, "helper", "report.pdf", t0.Add(time.Hour))
+	g := offer(t, s, "helper", "short.txt", t0.Add(time.Minute))
+	offer(t, s, "other", "elsewhere.txt", t0.Add(time.Hour))
+	if f.ID == 0 || g.ID <= f.ID || f.State != store.FileOffered {
+		t.Fatalf("offers: %+v %+v", f, g)
+	}
+	if got := must(s.File(ctx(t), f.ID)); got != f {
+		t.Fatalf("File = %+v, want %+v", got, f)
+	}
+	if _, err := s.File(ctx(t), f.ID+100); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing file: %v", err)
+	}
+	names := func(fs []store.File) (out []string) {
+		for _, f := range fs {
+			out = append(out, f.Name)
+		}
+		return out
+	}
+	if got := names(must(s.FilesTo(ctx(t), "helper", t0))); !slices.Equal(got, []string{"report.pdf", "short.txt"}) {
+		t.Fatalf("open offers: %v", got)
+	}
+	if got := names(must(s.FilesTo(ctx(t), "helper", t0.Add(2*time.Minute)))); !slices.Equal(got, []string{"report.pdf"}) {
+		t.Fatalf("open offers after one expired: %v", got)
+	}
+	// UpdateFile changes what may change and keeps the rest.
+	u := must(s.UpdateFile(ctx(t), f.ID, func(x *store.File) error {
+		x.Size, x.SHA256, x.DownKey, x.UpSeen, x.DownSeen = 10, "ab", "down", t0.Add(time.Second), t0.Add(2*time.Second)
+		x.Holder, x.HolderURL, x.Expires = "p1", "http://p1:8080", t0.Add(2*time.Hour)
+		x.Name, x.To, x.From, x.Person, x.Conv, x.Created = "evil", "mallory", "mallory", "p-mallory", 99, t0.Add(time.Hour)
+		return nil
+	}))
+	want := f
+	want.Size, want.SHA256, want.DownKey, want.UpSeen, want.DownSeen = 10, "ab", "down", t0.Add(time.Second), t0.Add(2*time.Second)
+	want.Holder, want.HolderURL, want.Expires = "p1", "http://p1:8080", t0.Add(2*time.Hour)
+	if u != want {
+		t.Fatalf("UpdateFile = %+v, want %+v", u, want)
+	}
+	if got := must(s.File(ctx(t), f.ID)); got != want {
+		t.Fatalf("after UpdateFile: %+v, want %+v", got, want)
+	}
+	// An error from fn changes nothing.
+	boom := errors.New("boom")
+	if _, err := s.UpdateFile(ctx(t), f.ID, func(x *store.File) error { x.Size = 99; return boom }); !errors.Is(err, boom) {
+		t.Fatalf("UpdateFile error: %v", err)
+	}
+	if got := must(s.File(ctx(t), f.ID)); got.Size != 10 {
+		t.Fatalf("a failed update changed the size to %d", got.Size)
+	}
+	if _, err := s.UpdateFile(ctx(t), f.ID+100, func(*store.File) error { return nil }); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("updating a missing file: %v", err)
+	}
+	// A delivered offer is no longer open.
+	must(s.UpdateFile(ctx(t), f.ID, func(x *store.File) error { x.State, x.Done = store.FileDelivered, t0; return nil }))
+	if got := names(must(s.FilesTo(ctx(t), "helper", t0))); !slices.Equal(got, []string{"short.txt"}) {
+		t.Fatalf("open offers after a delivery: %v", got)
+	}
+}
+
+// testConcurrentFileUpdates: updates of one offer at once lose none of each
+// other's changes, as the sender's and the recipient's sides check in
+// together.
+func testConcurrentFileUpdates(t *testing.T, s store.Store) {
+	f := offer(t, s, "helper", "f", t0.Add(time.Hour))
+	const n = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, 2*n)
+	for range n {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err := s.UpdateFile(ctx(t), f.ID, func(x *store.File) error { x.Size++; return nil })
+			errs <- err
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := s.UpdateFile(ctx(t), f.ID, func(x *store.File) error { x.SHA256 += "x"; return nil })
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		ok(t, err)
+	}
+	got := must(s.File(ctx(t), f.ID))
+	if got.Size != -1+n || len(got.SHA256) != n {
+		t.Fatalf("after %d updates of each: size %d, sha %q", n, got.Size, got.SHA256)
 	}
 }

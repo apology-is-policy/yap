@@ -95,7 +95,8 @@ func newEnvWith(t *testing.T, st store.Store, prov auth.Provider, pol string, op
 	}
 	ts := httptest.NewUnstartedServer(nil)
 	cfg := server.Config{Store: st, Auth: prov, Policy: holder, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PublicURL: "http://" + ts.Listener.Addr().String(), WakeHold: 2 * time.Second}
+		PublicURL: "http://" + ts.Listener.Addr().String(), WakeHold: 2 * time.Second,
+		RelayURL: "http://" + ts.Listener.Addr().String()}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -718,7 +719,7 @@ func TestToolAnnotations(t *testing.T) {
 		t.Fatal(err)
 	}
 	readOnly := map[string]bool{"history": true, "rooms": true, "who": true, "wake_setup": true}
-	if len(res.Tools) != 8 {
+	if len(res.Tools) != 10 {
 		t.Fatalf("%d tools", len(res.Tools))
 	}
 	for _, tool := range res.Tools {

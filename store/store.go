@@ -99,6 +99,43 @@ type Message struct {
 	At      time.Time
 }
 
+// File is an offer of a file from one agent to another. Yap relays the
+// file's bytes while both agents' helpers are connected and keeps none of
+// them; it keeps only this record.
+type File struct {
+	ID     int64
+	Conv   int64  // the direct conversation the offer was posted in
+	From   string // the sender's name
+	Person string // the sender's person ID
+	To     string // the recipient's name
+	Name   string // the file's name, without folders
+	// Size and SHA256 are what the sender's helper declared when it first
+	// checked in; Size is -1 until then.
+	Size   int64
+	SHA256 string
+	// UpKey and DownKey are SHA-256 hashes, in hex, of the keys the sender's
+	// and the recipient's helpers present. DownKey is empty until the
+	// recipient asks for the file.
+	UpKey, DownKey string
+	State          string // FileOffered, FileDelivered or FileFailed
+	Created        time.Time
+	Expires        time.Time
+	// UpSeen and DownSeen are when each side's helper last checked in.
+	UpSeen, DownSeen time.Time
+	// Holder is the server process that holds the sender's upload while it
+	// waits for the recipient's download, and HolderURL is where the other
+	// processes reach it. Both are empty when no upload waits.
+	Holder, HolderURL string
+	Done              time.Time // when it was delivered or failed
+}
+
+// The states of a file offer.
+const (
+	FileOffered   = "offered"
+	FileDelivered = "delivered"
+	FileFailed    = "failed"
+)
+
 // Notice kinds, in order of precedence.
 const (
 	NoticeDirect  = "direct"
@@ -300,6 +337,20 @@ type Store interface {
 	// ClaimWakes marks the pending notices of name created at or after since
 	// as woken by session, and returns them. Each notice is claimed once.
 	ClaimWakes(ctx context.Context, name, session string, since, at time.Time) ([]NoticeMessage, error)
+
+	// OfferFile records a file offer and returns it with its ID.
+	OfferFile(ctx context.Context, f File) (File, error)
+	// File returns a file offer by ID.
+	File(ctx context.Context, id int64) (File, error)
+	// FilesTo returns the offers to name that are still open at now, neither
+	// delivered nor failed nor expired, oldest first.
+	FilesTo(ctx context.Context, name string, now time.Time) ([]File, error)
+	// UpdateFile reads an offer, lets fn change it and writes it back, in one
+	// transaction that holds the offer against other changes; fn may run
+	// again if the transaction is retried. An error from fn changes nothing
+	// and is returned. ID, Conv, From, Person, To, Name and Created stay as
+	// they are.
+	UpdateFile(ctx context.Context, id int64, fn func(f *File) error) (File, error)
 
 	// Events returns the notifier that carries this store's events, or nil
 	// if the store has none. Without one, Yap's waiting requests look again

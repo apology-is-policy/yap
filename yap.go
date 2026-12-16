@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -132,6 +133,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, newProvid
 	policyPath := fs.String("policy", env("YAP_POLICY", ""), "policy file; without one, every person may connect (YAP_POLICY)")
 	wakeTokenCmd := fs.String("wake-token-cmd", env("YAP_WAKE_TOKEN_CMD", ""),
 		"command the wake script runs to get a token, given to agents in wake_setup (YAP_WAKE_TOKEN_CMD)")
+	relayURL := fs.String("relay-url", env("YAP_RELAY_URL", ""),
+		"where the other processes that share the store reach this one, such as http://10.0.0.7:8080;\n"+
+			"needed with replicas, so that a file download can reach the process holding the upload (YAP_RELAY_URL)")
+	fileMax := fs.String("file-max", env("YAP_FILE_MAX", "1G"), "largest file Yap relays, in bytes or with K, M or G (YAP_FILE_MAX)")
 	authName := "built in"
 	if newProvider == nil {
 		authName = env("YAP_AUTH", "")
@@ -145,8 +150,13 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, newProvid
 		return 2
 	}
 	log := slog.New(slog.NewTextHandler(stderr, nil))
+	max, err := parseSize(*fileMax)
+	if err != nil {
+		fmt.Fprintf(stderr, "yap: --file-max: %v\n", err)
+		return 2
+	}
 	cfg := config{listen: *listen, public: *public, dsn: *storeDSN, policy: *policyPath,
-		auth: authName, newProvider: newProvider, wakeTokenCmd: *wakeTokenCmd}
+		auth: authName, newProvider: newProvider, wakeTokenCmd: *wakeTokenCmd, relayURL: *relayURL, fileMax: max}
 	if err := serve(ctx, log, cfg, o); err != nil {
 		log.Error("yap", "err", err)
 		return 1
@@ -214,10 +224,42 @@ func checkPublicURL(raw string) error {
 	return fmt.Errorf("--url %s: want https://", raw)
 }
 
+// parseSize reads a size in bytes, or with the suffix K, M or G (powers of
+// 1024).
+func parseSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	mult := int64(1)
+	for i, suf := range []string{"K", "M", "G"} {
+		if strings.HasSuffix(s, suf) {
+			s, mult = strings.TrimSuffix(s, suf), int64(1)<<(10*(i+1))
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 1 || n > (1<<50)/mult {
+		return 0, fmt.Errorf("want a size such as 1G or 500M")
+	}
+	return n * mult, nil
+}
+
+// checkRelayURL accepts an http or https URL with a host and no path.
+func checkRelayURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.Trim(u.Path, "/") != "" ||
+		u.RawQuery != "" || u.User != nil {
+		return fmt.Errorf("--relay-url %q: want http://HOST:PORT or https://HOST:PORT", raw)
+	}
+	return nil
+}
+
 type config struct {
 	listen, public, dsn, policy, auth string
 	newProvider                       NewProvider
 	wakeTokenCmd                      string
+	relayURL                          string
+	fileMax                           int64
 }
 
 func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error {
@@ -230,6 +272,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error 
 	}
 	if strings.ContainsAny(cfg.wakeTokenCmd, "\n\r") {
 		return errors.New("--wake-token-cmd: one line, please")
+	}
+	if err := checkRelayURL(cfg.relayURL); err != nil {
+		return err
 	}
 	var p auth.Provider
 	var err error
@@ -282,7 +327,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error 
 
 	server.Version = version()
 	srv, err := server.New(server.Config{Store: st, Auth: p, Policy: holder, PublicURL: public, Log: log,
-		WakeTokenCmd: cfg.wakeTokenCmd})
+		WakeTokenCmd: cfg.wakeTokenCmd, RelayURL: strings.TrimRight(cfg.relayURL, "/"), FileMax: cfg.fileMax})
 	if err != nil {
 		return err
 	}

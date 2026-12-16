@@ -203,8 +203,8 @@ func TestRetryableErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for q, want := range map[string]bool{
-		"INSERT INTO k (a, b, c) VALUES ('1', '2', '1')": true,
-		"INSERT INTO k (a, b, c) VALUES ('2', '1', '1')": true,
+		"INSERT INTO k (a, b, c) VALUES ('1', '2', '1')":  true,
+		"INSERT INTO k (a, b, c) VALUES ('2', '1', '1')":  true,
 		"INSERT INTO k (a, b, c) VALUES ('3', '3', NULL)": false,
 		"INSERT INTO nowhere (a) VALUES (1)":              false,
 	} {

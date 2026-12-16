@@ -108,6 +108,27 @@ func TestCheckPublicURL(t *testing.T) {
 	}
 }
 
+func TestFileFlags(t *testing.T) {
+	for in, want := range map[string]int64{"1G": 1 << 30, "500m": 500 << 20, " 64K ": 64 << 10, "1000": 1000,
+		"0": 0, "-1": 0, "1T": 0, "G": 0, "1.5G": 0, "": 0, "99999999999G": 0} {
+		got, err := parseSize(in)
+		if got != want || (err == nil) != (want > 0) {
+			t.Errorf("parseSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for raw, ok := range map[string]bool{
+		"": true, "http://10.0.0.7:8080": true, "https://yap-1.example:8443/": true,
+		"10.0.0.7:8080": false, "ftp://x": false, "http://x/path": false, "http://x?q=1": false, "http://u:p@x": false,
+	} {
+		if err := checkRelayURL(raw); (err == nil) != ok {
+			t.Errorf("checkRelayURL(%q): %v", raw, err)
+		}
+	}
+	if code, _, errb := run(t, nil, "serve", "--file-max", "lots"); code != 2 || !strings.Contains(errb, "--file-max") {
+		t.Fatalf("bad --file-max: %d %s", code, errb)
+	}
+}
+
 type bearer string
 
 func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {

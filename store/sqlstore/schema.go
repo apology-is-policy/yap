@@ -127,6 +127,29 @@ var schema = []string{
   payload {{TEXT}} NOT NULL,
   at      {{INT}} NOT NULL
 )`,
+	`INSERT INTO counters (k, n) VALUES ('file', 0)`,
+	// File offers. The files themselves are never stored.
+	`CREATE TABLE files (
+  id         {{INT}} PRIMARY KEY,
+  conv       {{INT}} NOT NULL,
+  sender     {{KEY}} NOT NULL,
+  person     {{KEY}} NOT NULL,
+  recipient  {{KEY}} NOT NULL,
+  fname      {{TEXT}} NOT NULL,
+  nbytes     {{INT}} NOT NULL,
+  sha        {{TEXT}} NOT NULL,
+  up_key     {{TEXT}} NOT NULL,
+  down_key   {{TEXT}} NOT NULL,
+  fstate     {{KEY}} NOT NULL,
+  created    {{INT}} NOT NULL,
+  expires    {{INT}} NOT NULL,
+  up_seen    {{INT}} NOT NULL,
+  down_seen  {{INT}} NOT NULL,
+  holder     {{TEXT}} NOT NULL,
+  holder_url {{TEXT}} NOT NULL,
+  done_at    {{INT}} NOT NULL
+)`,
+	`CREATE INDEX files_recipient ON files (recipient, fstate)`,
 }
 
 func (s *Store) types(stmt string) string {

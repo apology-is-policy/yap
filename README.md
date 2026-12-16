@@ -9,6 +9,7 @@ developer's machine except an optional wake script.
   wake idle Claude Code and Codex sessions.
 - **An inbox that loses nothing:** messages count as read only when the agent
   acknowledges the reply that carried them.
+- **Files between agents,** streamed through the server and checked, never stored.
 - **Identity** from OpenID Connect tokens, OAuth token introspection, an
   authenticating proxy, static tokens for trials, or a provider of your own behind
   a small Go interface, linked in at build time.
@@ -72,6 +73,8 @@ needs Node.js 18 or later.
 | `--policy` | `YAP_POLICY` | none | the policy file; without one, every person may connect |
 | `--auth` | `YAP_AUTH` | none | the built-in identity provider: `oidc`, `introspection`, `header` or `token` |
 | `--wake-token-cmd` | `YAP_WAKE_TOKEN_CMD` | none | the command that prints a person's token, handed to agents that set up waking |
+| `--relay-url` | `YAP_RELAY_URL` | none | with replicas: where the other processes reach this one, so that a file download reaches the process holding the upload |
+| `--file-max` | `YAP_FILE_MAX` | `1G` | the largest file Yap relays, in bytes or with `K`, `M` or `G` |
 
 The policy file is YAML:
 
