@@ -58,21 +58,18 @@ func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended,
 		out = store.Appended{}
 		// Taking the next sequence number writes the conversation's row, so
 		// appends to one conversation wait for each other, or conflict and
-		// run again, and their sequence numbers become visible in order.
-		n, err := t.changed(ctx, "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = ? AND archived = 0", m.Conv)
-		if err != nil {
+		// run again, and their sequence numbers become visible in order. An
+		// append to an archived conversation ends here, and takes nothing.
+		if _, err := t.exec(ctx, "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = ?", m.Conv); err != nil {
 			return err
-		}
-		if n == 0 {
-			var archived int
-			if err := t.row(ctx, "SELECT archived FROM conversations WHERE id = ?", m.Conv).Scan(&archived); err != nil {
-				return notFound(err)
-			}
-			return store.ErrArchived
 		}
 		var seq int64
-		if err := t.row(ctx, "SELECT last_seq FROM conversations WHERE id = ?", m.Conv).Scan(&seq); err != nil {
-			return err
+		var archived int
+		if err := t.row(ctx, "SELECT last_seq, archived FROM conversations WHERE id = ?", m.Conv).Scan(&seq, &archived); err != nil {
+			return notFound(err)
+		}
+		if archived != 0 {
+			return store.ErrArchived
 		}
 		if dup, ok, err := t.duplicate(ctx, m); err != nil {
 			return err
@@ -145,6 +142,12 @@ func (t *txn) duplicate(ctx context.Context, m store.NewMessage) (store.Message,
 
 // guard says why a wake of name by m's author would exceed the limits, or ""
 // if it would not.
+//
+// It counts rows that it only reads. Appends to one conversation take turns
+// through its row, but appends to different conversations at the same moment
+// may each count the same notices: name then gets one wake more than the
+// limit for each such append. That is the worst case, and the limits are
+// there against storms of wakes, which it does not let through.
 func (t *txn) guard(ctx context.Context, m store.NewMessage, name string) (string, error) {
 	g := m.Guard
 	if g.PairMax > 0 {

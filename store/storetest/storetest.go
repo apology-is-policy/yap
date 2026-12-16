@@ -83,6 +83,17 @@ func Run(t *testing.T, f Factory) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("Races", func(t *testing.T) {
+		defer catch(t)
+		s := f.New(t)
+		t.Cleanup(func() { s.Close() })
+		r := s
+		if f.Replica != nil {
+			r = f.Replica(t, s)
+			t.Cleanup(func() { r.Close() })
+		}
+		testRaces(t, s, r)
+	})
 	if f.Replica != nil {
 		t.Run("Replicas", func(t *testing.T) {
 			defer catch(t)
@@ -965,6 +976,246 @@ func testRelease(t *testing.T, s store.Store) {
 	// Someone else may now claim it.
 	if _, err := s.ClaimName(ctx(t), "helper", "p-bob", t0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// race runs fa and fb at the same moment and returns their errors.
+func race(fa, fb func() error) (ea, eb error) {
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() { <-start; ea = fa() })
+	wg.Go(func() { <-start; eb = fb() })
+	close(start)
+	wg.Wait()
+	return ea, eb
+}
+
+// oneWins reports whether exactly one of ea and eb is nil and the other is
+// lost.
+func oneWins(ea, eb, lost error) bool {
+	return ea == nil && errors.Is(eb, lost) || eb == nil && errors.Is(ea, lost)
+}
+
+// testRaces runs operations that decide from what they read on two stores at
+// the same moment, for the same keys: on two replicas if the factory opens
+// them, else on one store from two goroutines. Where one must win, exactly
+// one does, and what it wrote stays.
+func testRaces(t *testing.T, a, b store.Store) {
+	const rounds = 10
+	c := ctx(t)
+	person(t, a, "p-a", "pa")
+	person(t, a, "p-b", "pb")
+	rm := room(t, a, "races", false)
+	for i := range rounds {
+		// Two owners claim one name.
+		name := fmt.Sprint("agent-", i)
+		ea, eb := race(
+			func() error { _, err := a.ClaimName(c, name, "p-a", t0); return err },
+			func() error { _, err := b.ClaimName(c, name, "p-b", t0); return err })
+		if !oneWins(ea, eb, store.ErrTaken) {
+			t.Fatalf("ClaimName %s: %v and %v, want one nil and one ErrTaken", name, ea, eb)
+		}
+		winner := map[bool]string{true: "p-a", false: "p-b"}[ea == nil]
+		if n, _ := must2(b.LookupName(c, name)); n.Owner != winner || n.Kind != store.KindAgent {
+			t.Fatalf("ClaimName %s: won by %s, kept %+v", name, winner, n)
+		}
+
+		// Two create one room.
+		var ra, rb store.Conversation
+		name = fmt.Sprint("room-", i)
+		ea, eb = race(
+			func() (err error) {
+				ra, err = a.CreateRoom(c, store.Conversation{Name: name, CreatedBy: "p-a", CreatedAt: t0})
+				return err
+			},
+			func() (err error) {
+				rb, err = b.CreateRoom(c, store.Conversation{Name: name, CreatedBy: "p-b", CreatedAt: t0})
+				return err
+			})
+		if !oneWins(ea, eb, store.ErrExists) {
+			t.Fatalf("CreateRoom %s: %v and %v, want one nil and one ErrExists", name, ea, eb)
+		}
+		won := map[bool]store.Conversation{true: ra, false: rb}[ea == nil]
+		if got := must(a.RoomByName(c, name)); got.ID != won.ID || got.CreatedBy != won.CreatedBy {
+			t.Fatalf("CreateRoom %s: returned %+v, kept %+v", name, won, got)
+		}
+
+		// Two open one direct conversation.
+		parts := []store.Participant{{Name: fmt.Sprint("x-", i), Person: "p-a"}, {Name: fmt.Sprint("y-", i), Person: "p-b"}}
+		var da, db store.Conversation
+		ea, eb = race(
+			func() (err error) { da, err = a.DirectConversation(c, parts, true, t0); return err },
+			func() (err error) { db, err = b.DirectConversation(c, parts, true, t0); return err })
+		ok(t, ea)
+		ok(t, eb)
+		if da.ID != db.ID || len(da.Participants) != 2 || len(db.Participants) != 2 {
+			t.Fatalf("DirectConversation: %+v and %+v", da, db)
+		}
+		if fs := must(b.Follows(c, parts[1].Name)); len(fs) != 1 || fs[0].Conv != da.ID {
+			t.Fatalf("DirectConversation: follows of %s: %+v", parts[1].Name, fs)
+		}
+
+		// Two waiters of one session register; the newer is current.
+		sess := fmt.Sprint("s-", i)
+		var sb int
+		ea, eb = race(
+			func() error { _, err := a.RegisterWaiter(c, "w", sess, "100-a", 100, t0); return err },
+			func() (err error) { sb, err = b.RegisterWaiter(c, "w", sess, "200-b", 200, t0); return err })
+		ok(t, ea)
+		ok(t, eb)
+		if sb != store.WaiterCurrent {
+			t.Fatal("RegisterWaiter: the newer waiter is not current")
+		}
+		if st := must(a.WaiterState(c, "w", sess, "200-b")); st != store.WaiterCurrent {
+			t.Fatal("RegisterWaiter: the newer waiter lost its place")
+		}
+		if st := must(a.WaiterState(c, "w", sess, "100-a")); st != store.WaiterSuperseded {
+			t.Fatal("RegisterWaiter: the older waiter took over")
+		}
+
+		// One person signs in twice at once: one person, one handle.
+		id, h := fmt.Sprint("p-new-", i), fmt.Sprint("new-", i)
+		var pa, pb store.Person
+		ea, eb = race(
+			func() (err error) {
+				pa, err = a.SeePerson(c, store.Person{ID: id, User: h, Person: true, Handle: h}, t0)
+				return err
+			},
+			func() (err error) {
+				pb, err = b.SeePerson(c, store.Person{ID: id, User: h, Person: true, Handle: h}, t0)
+				return err
+			})
+		ok(t, ea)
+		ok(t, eb)
+		if pa.Handle != h || pb.Handle != h {
+			t.Fatalf("SeePerson twice: handles %q and %q", pa.Handle, pb.Handle)
+		}
+		if n, p := must2(a.LookupName(c, h)); n.Owner != id || n.Kind != store.KindPerson || p.ID != id {
+			t.Fatalf("SeePerson twice: %+v %+v", n, p)
+		}
+		if _, _, err := a.LookupName(c, h+"-2"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("SeePerson twice took a second handle: %v", err)
+		}
+
+		// Two people with one username sign in at once: two handles.
+		h = fmt.Sprint("dup-", i)
+		ids := []string{"p-" + h + "-a", "p-" + h + "-b"}
+		ea, eb = race(
+			func() (err error) {
+				pa, err = a.SeePerson(c, store.Person{ID: ids[0], User: h, Person: true, Handle: h}, t0)
+				return err
+			},
+			func() (err error) {
+				pb, err = b.SeePerson(c, store.Person{ID: ids[1], User: h, Person: true, Handle: h}, t0)
+				return err
+			})
+		ok(t, ea)
+		ok(t, eb)
+		if got := []string{pa.Handle, pb.Handle}; !slices.Contains(got, h) || !slices.Contains(got, h+"-2") {
+			t.Fatalf("one username, two people: handles %v", got)
+		}
+		for j, p := range []store.Person{pa, pb} {
+			if n, _ := must2(b.LookupName(c, p.Handle)); n.Owner != ids[j] {
+				t.Fatalf("one username, two people: %s belongs to %s, not %s", p.Handle, n.Owner, ids[j])
+			}
+		}
+
+		// An agent releases a name while a person with that username signs
+		// in: either way, the person gets it, without the agent's follows.
+		h = fmt.Sprint("take-", i)
+		must(a.ClaimName(c, h, "p-a", t0))
+		ok(t, a.Follow(c, h, rm.ID))
+		ea, eb = race(
+			func() error { return a.ReleaseName(c, h) },
+			func() (err error) {
+				pb, err = b.SeePerson(c, store.Person{ID: "p-" + h, User: h, Person: true, Handle: h}, t0)
+				return err
+			})
+		if ea != nil && !errors.Is(ea, store.ErrNotFound) {
+			t.Fatalf("ReleaseName during a sign-in: %v", ea)
+		}
+		ok(t, eb)
+		if n, _ := must2(a.LookupName(c, h)); pb.Handle != h || n.Owner != "p-"+h || n.Kind != store.KindPerson {
+			t.Fatalf("ReleaseName during a sign-in: handle %q, name %+v", pb.Handle, n)
+		}
+		if fs := must(a.Follows(c, h)); len(fs) != 0 {
+			t.Fatalf("ReleaseName during a sign-in: the agent's follows stayed: %+v", fs)
+		}
+
+		// Two add one member, and two follow for one name.
+		member, follower := fmt.Sprint("p-m-", i), fmt.Sprint("f-", i)
+		ea, eb = race(
+			func() error { return a.AddMember(c, rm.ID, member, "p-a", t0) },
+			func() error { return b.AddMember(c, rm.ID, member, "p-b", t0) })
+		ok(t, ea)
+		ok(t, eb)
+		ea, eb = race(
+			func() error { return a.Follow(c, follower, rm.ID) },
+			func() error { return b.Follow(c, follower, rm.ID) })
+		ok(t, ea)
+		ok(t, eb)
+		if fs := must(a.Follows(c, follower)); len(fs) != 1 {
+			t.Fatalf("Follow twice: %+v", fs)
+		}
+	}
+	if rooms := must(a.Rooms(c)); len(rooms) != rounds+1 {
+		t.Fatalf("%d rooms, want %d", len(rooms), rounds+1)
+	}
+	if ds := must(b.DirectConversationsOf(c, "p-a")); len(ds) != rounds {
+		t.Fatalf("%d direct conversations, want %d", len(ds), rounds)
+	}
+	if ms := must(b.Members(c, rm.ID)); len(ms) != rounds {
+		t.Fatalf("%d members, want %d", len(ms), rounds)
+	}
+
+	// Two replicas sync the same standing rooms as they start.
+	standing := []store.Conversation{{Name: "std-1"}, {Name: "std-2", Private: true, Members: []string{"group:x"}}}
+	ea, eb := race(
+		func() error { return a.SyncStandingRooms(c, standing, t0) },
+		func() error { return b.SyncStandingRooms(c, standing, t0) })
+	ok(t, ea)
+	ok(t, eb)
+	for _, sr := range standing {
+		if got := must(b.RoomByName(c, sr.Name)); !got.Standing || got.Private != sr.Private {
+			t.Fatalf("standing room %s: %+v", sr.Name, got)
+		}
+	}
+	if rooms := must(a.Rooms(c)); len(rooms) != rounds+3 {
+		t.Fatalf("%d rooms after the standing ones, want %d", len(rooms), rounds+3)
+	}
+
+	// Waiters on both claim the same wakes: each once.
+	const wakes = 20
+	for i := range wakes {
+		post(t, a, rm.ID, "alice", fmt.Sprint("@bob ", i), t0, store.NoticeTarget{Name: "bob", Kind: store.NoticeMention, Wake: true})
+	}
+	claims := func(s store.Store, sess string, out *[]store.NoticeMessage) func() error {
+		return func() error {
+			for range 3 {
+				got, err := s.ClaimWakes(c, "bob", sess, time.Time{}, t0)
+				if err != nil {
+					return err
+				}
+				*out = append(*out, got...)
+			}
+			return nil
+		}
+	}
+	var ga, gb []store.NoticeMessage
+	ea, eb = race(claims(a, "sa", &ga), claims(b, "sb", &gb))
+	ok(t, ea)
+	ok(t, eb)
+	seen := map[int64]int{}
+	for _, m := range append(ga, gb...) {
+		seen[m.ID]++
+	}
+	if len(seen) != wakes {
+		t.Fatalf("claimed %d of %d wakes", len(seen), wakes)
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("wake %d claimed %d times", id, n)
+		}
 	}
 }
 

@@ -650,17 +650,33 @@ reverse proxy.
   `Dialect` for what differs: placeholders, column types, whether schema statements
   may share a transaction, which errors mean "run this transaction again", and how
   events travel.
-  - The statements are plain SQL: transactions; `INSERT ... ON CONFLICT (...) DO
-    NOTHING`; `UPDATE`s whose `WHERE` clause decides, checked by the number of rows
-    they changed; joins, `NOT EXISTS` and `LIMIT`. They need no `RETURNING`,
-    `SELECT ... FOR UPDATE`, advisory locks, `LastInsertId`, or `LISTEN`/`NOTIFY`.
+  - The statements are plain SQL: transactions; `INSERT`, and `UPDATE` and `DELETE`
+    of rows named by their keys; joins, `NOT EXISTS` and `LIMIT`. They need no
+    `ON CONFLICT`, `RETURNING`, `SELECT ... FOR UPDATE`, advisory locks,
+    `LastInsertId` or `LISTEN`/`NOTIFY`, and never use the number of rows a
+    statement changed: some databases count the rows of a whole transaction.
+  - Key columns hold at most 200 bytes, and an index at most two of them and one
+    integer, so that databases with short index keys can hold them.
+  - A transaction that decides what to write from what it reads does it in the
+    same way on every database. First it writes back, unchanged, a row that it
+    decides from and might not otherwise write: a database with locks holds other
+    writers of that row, and one with optimistic concurrency checks at `COMMIT`
+    that nobody changed it. Then it reads, decides, and writes by key. A row it
+    found absent it inserts with a plain `INSERT`; if another transaction inserted
+    the same key first, the unique key is violated, which every dialect calls
+    retryable, and the transaction runs again and finds the row.
+  - The limits on wakes count notices that the append only reads. Appends to
+    different conversations at the same moment can each count the same notices,
+    so a name can get one wake over the limit for each of them. The limits are
+    against storms of wakes, which this does not let through.
   - IDs come from counter rows. Transactions that take a number wait for each
     other, or conflict and run again, so numbers are taken in commit order.
   - A message takes its sequence number by adding one to its conversation's row,
     so appends to one conversation become visible in order. A reader never sees a
     message before an earlier one.
-  - A wake is claimed with one conditional `UPDATE` per notice. Of two waiters,
-    exactly one changes the row.
+  - A wake is claimed with one transaction per notice that holds the notice's
+    row, finds it pending and marks it. Of two waiters, exactly one finds it
+    pending.
   - Every transaction runs again from the start, a bounded number of times, when
     the dialect says that an error means it lost a conflict. Databases with
     optimistic concurrency report such conflicts at `COMMIT`.
@@ -675,9 +691,15 @@ reverse proxy.
 - **Conformance.** One suite in `store/storetest` runs against each implementation
   in CI, with Postgres in a container. It also covers what replicas and optimistic
   databases make hard: concurrent appends read in order by a concurrent reader,
-  wakes claimed exactly once, and a transaction with a failed statement writing
-  nothing. Another storage system can implement the same interface and pass the
-  same suite.
+  wakes claimed exactly once, a transaction with a failed statement writing
+  nothing, and two replicas racing for one name, room, direct conversation,
+  waiter, handle or wake. Another storage system can implement the same interface
+  and pass the same suite.
+  - sqlstore's own tests also run the suite through strict connections, on
+    which row counts, `ON CONFLICT`, `RETURNING` and `FOR UPDATE` fail. On
+    Postgres they run it at `REPEATABLE READ` as well, where a transaction reads
+    one snapshot and fails if another changed a row that it writes: close to a
+    database with optimistic concurrency.
 - **Notifications.** Wakes and live updates go through a `store.Notifier`, in one of
   three ways:
   - in memory, for SQLite with one process;

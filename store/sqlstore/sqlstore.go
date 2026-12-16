@@ -5,12 +5,30 @@
 // up. Postgres lets several identical replicas share one database. A database
 // of another kind needs a Dialect of its own, and [New].
 //
-// The statements are plain SQL: transactions; INSERT ... ON CONFLICT (...) DO
-// NOTHING; UPDATEs whose WHERE clause decides, checked by the number of rows
-// they changed; joins, NOT EXISTS and LIMIT. They need no RETURNING, SELECT
-// ... FOR UPDATE, advisory locks or LastInsertId, and no LISTEN and NOTIFY:
-// IDs come from counter rows, and events can travel through a table that
-// every process polls.
+// The statements are plain SQL: transactions; INSERT, and UPDATE and DELETE
+// of rows named by their keys; joins, NOT EXISTS and LIMIT. They need no ON
+// CONFLICT, RETURNING, SELECT ... FOR UPDATE, advisory locks or LastInsertId,
+// never use the number of rows a statement changed, and need no LISTEN and
+// NOTIFY: IDs come from counter rows, and events can travel through a table
+// that every process polls.
+//
+// A transaction that decides what to write from what it reads works the same
+// way on every database:
+//
+//   - First it writes back, unchanged, a row that it will decide from and
+//     might not otherwise write. A database with locks then holds other
+//     writers of that row until this transaction ends; one with optimistic
+//     concurrency checks at COMMIT that no other transaction changed it.
+//   - It reads, and decides in Go.
+//   - It inserts a row that it found absent with a plain INSERT. If another
+//     transaction inserted the same key first, the INSERT or the COMMIT
+//     fails with a violated unique key, which the dialect reports as
+//     retryable; running again, the transaction finds the row.
+//   - It updates and deletes rows by their keys.
+//
+// Decisions from rows that a transaction only reads, such as the limits on
+// wakes, can be off when transactions run at the same moment; the methods
+// that make them say by how much.
 package sqlstore
 
 import (
@@ -40,8 +58,9 @@ type Dialect struct {
 	// from 1, such as "$1". Without it, parameters are "?".
 	Placeholder func(n int) string
 	// Key, Text and Int are the column types of the schema. Key is text in
-	// keys and indexes, never longer than 255 bytes; Text is text of any
-	// length, never indexed; Int is a 64-bit integer.
+	// keys and indexes, never longer than 200 bytes; an index holds at most
+	// two Key columns and one Int. Text is text of any length, never
+	// indexed; Int is a 64-bit integer.
 	Key, Text, Int string
 	// DDLInTransaction says that a schema statement may share a transaction
 	// with other statements. Without it, each schema statement runs on its
@@ -49,9 +68,10 @@ type Dialect struct {
 	DDLInTransaction bool
 	// Retryable reports whether an error means that the transaction lost a
 	// conflict with another one and should run again from the start. Such
-	// errors may come from any statement or from COMMIT. A database with
-	// optimistic concurrency reports conflicting writes this way, and often
-	// also a unique key that another transaction took first.
+	// errors may come from any statement or from COMMIT. A violated unique
+	// key must count: sqlstore inserts rows that it found absent, and another
+	// transaction may have inserted the same key first. A database with
+	// optimistic concurrency also reports conflicting writes this way.
 	Retryable func(error) bool
 
 	// Events reach the other processes that serve Yap in one of three ways.
@@ -77,9 +97,14 @@ func SQLite() Dialect {
 		Name: "sqlite", Key: "TEXT", Text: "TEXT", Int: "INTEGER",
 		DDLInTransaction: true, SingleProcess: true,
 		Retryable: func(err error) bool {
-			// SQLITE_BUSY and SQLITE_LOCKED, when the busy timeout runs out.
+			// SQLITE_BUSY and SQLITE_LOCKED, when the busy timeout runs
+			// out, and SQLITE_CONSTRAINT_PRIMARYKEY and _UNIQUE.
 			var e interface{ Code() int }
-			return errors.As(err, &e) && (e.Code()&0xff == 5 || e.Code()&0xff == 6)
+			if !errors.As(err, &e) {
+				return false
+			}
+			c := e.Code()
+			return c&0xff == 5 || c&0xff == 6 || c == 1555 || c == 2067
 		},
 	}
 }
@@ -124,15 +149,19 @@ func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
 
 // OpenSQLite opens a SQLite database file the way Open does.
 func OpenSQLite(path string) (*sql.DB, error) {
-	// BEGIN IMMEDIATE makes writers queue for the lock instead of failing
-	// when a read transaction tries to become a write transaction.
-	db, err := sql.Open("sqlite", "file:"+path+
-		"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
 	return db, nil
+}
+
+func sqliteDSN(path string) string {
+	// BEGIN IMMEDIATE makes writers queue for the lock instead of failing
+	// when a read transaction tries to become a write transaction.
+	return "file:" + path +
+		"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 }
 
 // New returns a store on db, which it then owns, and creates or upgrades the
@@ -206,10 +235,6 @@ type querier interface {
 	query(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// errConflict means that a transaction found another one in its way; it runs
-// again.
-var errConflict = errors.New("conflict with another transaction")
-
 // maxAttempts bounds how often a transaction runs again after conflicts.
 const maxAttempts = 50
 
@@ -239,9 +264,6 @@ func (s *Store) retry(ctx context.Context, op func() error) error {
 }
 
 func (s *Store) retryable(err error) bool {
-	if errors.Is(err, errConflict) {
-		return true
-	}
 	for _, mine := range []error{errDuplicate, store.ErrNotFound, store.ErrExists, store.ErrTaken, store.ErrArchived,
 		context.Canceled, context.DeadlineExceeded} {
 		if errors.Is(err, mine) {
@@ -300,17 +322,6 @@ func (t *txn) exec(ctx context.Context, query string, args ...any) (sql.Result, 
 	return r, err
 }
 
-// changed runs a statement and returns how many rows it changed.
-func (t *txn) changed(ctx context.Context, query string, args ...any) (int64, error) {
-	r, err := t.exec(ctx, query, args...)
-	if err != nil {
-		return 0, err
-	}
-	n, err := r.RowsAffected()
-	t.fail(err)
-	return n, err
-}
-
 func (t *txn) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	rows, err := t.tx.QueryContext(ctx, t.s.q(query), args...)
 	t.fail(err)
@@ -340,17 +351,15 @@ func (t *txn) emit(ev store.Event) { t.events = append(t.events, ev) }
 // Numbers are taken in commit order, because transactions that take one wait
 // for each other or conflict.
 func (t *txn) nextID(ctx context.Context, counter string) (int64, error) {
-	n, err := t.changed(ctx, "UPDATE counters SET n = n + 1 WHERE k = ?", counter)
-	if err != nil {
-		return 0, err
-	}
-	if n != 1 {
-		err := fmt.Errorf("counter %q is missing", counter)
-		t.fail(err)
+	if _, err := t.exec(ctx, "UPDATE counters SET n = n + 1 WHERE k = ?", counter); err != nil {
 		return 0, err
 	}
 	var id int64
-	err = t.row(ctx, "SELECT n FROM counters WHERE k = ?", counter).Scan(&id)
+	err := t.row(ctx, "SELECT n FROM counters WHERE k = ?", counter).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = fmt.Errorf("counter %q is missing", counter)
+		t.fail(err)
+	}
 	return id, err
 }
 

@@ -219,14 +219,13 @@ func (s *Store) lockSchema(ctx context.Context) (func(), error) {
 		var held string
 		err := s.tx(ctx, func(t *txn) error {
 			held = ""
-			n, err := t.changed(ctx, "INSERT INTO meta (k, v) VALUES ('lock', ?) ON CONFLICT (k) DO NOTHING", token)
-			if err != nil || n == 1 {
-				return err
+			err := t.row(ctx, "SELECT v FROM meta WHERE k = 'lock'").Scan(&held)
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err // held by another process, or a failure
 			}
-			err = t.row(ctx, "SELECT v FROM meta WHERE k = 'lock'").Scan(&held)
-			if errors.Is(err, sql.ErrNoRows) {
-				return errConflict // released meanwhile
-			}
+			// If another process takes the lock first, the INSERT violates
+			// the key, and this transaction runs again and finds it held.
+			_, err = t.exec(ctx, "INSERT INTO meta (k, v) VALUES ('lock', ?)", token)
 			return err
 		})
 		if err != nil {

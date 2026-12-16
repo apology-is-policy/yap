@@ -21,8 +21,8 @@ func Postgres(dsn string) Dialect {
 		DDLInTransaction: true,
 		Retryable: func(err error) bool {
 			var e *pgconn.PgError
-			// serialization_failure and deadlock_detected
-			return errors.As(err, &e) && (e.Code == "40001" || e.Code == "40P01")
+			// serialization_failure, deadlock_detected and unique_violation
+			return errors.As(err, &e) && (e.Code == "40001" || e.Code == "40P01" || e.Code == "23505")
 		},
 		Notify: "SELECT pg_notify('yap', ?)",
 		Listen: func(ctx context.Context, ready func(), deliver func(string)) error {

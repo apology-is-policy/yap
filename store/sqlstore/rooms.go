@@ -111,15 +111,13 @@ func (s *Store) SyncStandingRooms(ctx context.Context, rooms []store.Conversatio
 				if id, err = t.nextID(ctx, "conv"); err != nil {
 					return err
 				}
-				n, err := t.changed(ctx, `INSERT INTO conversations
+				// If another replica creates the room first, the INSERT
+				// violates the key, and this transaction runs again.
+				if _, err := t.exec(ctx, `INSERT INTO conversations
 					(id, ukey, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
-					VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '', ?, 0) ON CONFLICT (ukey) DO NOTHING`,
-					id, roomKey(r.Name), store.Room, r.Name, r.Topic, b2i(r.Private), members, b2i(r.Quiet), ms(at))
-				if err != nil {
+					VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 0, '', ?, 0)`,
+					id, roomKey(r.Name), store.Room, r.Name, r.Topic, b2i(r.Private), members, b2i(r.Quiet), ms(at)); err != nil {
 					return err
-				}
-				if n == 0 {
-					return errConflict // created meanwhile; look again
 				}
 				continue
 			}
@@ -146,19 +144,25 @@ func (s *Store) SyncStandingRooms(ctx context.Context, rooms []store.Conversatio
 func (s *Store) CreateRoom(ctx context.Context, c store.Conversation) (store.Conversation, error) {
 	var out store.Conversation
 	err := s.tx(ctx, func(t *txn) error {
+		var one int
+		err := t.row(ctx, "SELECT 1 FROM conversations WHERE ukey = ?", roomKey(c.Name)).Scan(&one)
+		if err == nil {
+			return store.ErrExists
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		id, err := t.nextID(ctx, "conv")
 		if err != nil {
 			return err
 		}
-		n, err := t.changed(ctx, `INSERT INTO conversations
+		// If another transaction creates the room first, the INSERT violates
+		// the key, and this one runs again and finds the room.
+		if _, err := t.exec(ctx, `INSERT INTO conversations
 			(id, ukey, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
-			VALUES (?, ?, ?, ?, ?, ?, 0, '', ?, 0, ?, ?, 0) ON CONFLICT (ukey) DO NOTHING`,
-			id, roomKey(c.Name), store.Room, c.Name, c.Topic, b2i(c.Private), b2i(c.Quiet), c.CreatedBy, ms(c.CreatedAt))
-		if err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, 0, '', ?, 0, ?, ?, 0)`,
+			id, roomKey(c.Name), store.Room, c.Name, c.Topic, b2i(c.Private), b2i(c.Quiet), c.CreatedBy, ms(c.CreatedAt)); err != nil {
 			return err
-		}
-		if n == 0 {
-			return store.ErrExists
 		}
 		out, err = s.conv(ctx, t, "SELECT "+convCols+" FROM conversations WHERE id = ?", id)
 		return err
@@ -191,25 +195,32 @@ func (s *Store) DirectConversation(ctx context.Context, parts []store.Participan
 		return c, err
 	}
 	err = s.tx(ctx, func(t *txn) error {
+		var err error
+		c, err = s.conv(ctx, t, "SELECT "+convCols+" FROM conversations WHERE ukey = ?", key)
+		if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 		id, err := t.nextID(ctx, "conv")
 		if err != nil {
 			return err
 		}
+		// If another transaction creates the conversation first, the INSERT
+		// violates the key, and this one runs again and finds it.
 		if _, err := t.exec(ctx, `INSERT INTO conversations
 			(id, ukey, kind, name, topic, private, standing, members, quiet, archived, created_by, created_at, last_seq)
-			VALUES (?, ?, ?, '', '', 1, 0, '', 0, 0, '', ?, 0) ON CONFLICT (ukey) DO NOTHING`,
+			VALUES (?, ?, ?, '', '', 1, 0, '', 0, 0, '', ?, 0)`,
 			id, key, store.Direct, ms(at)); err != nil {
 			return err
 		}
-		if err := t.row(ctx, "SELECT id FROM conversations WHERE ukey = ?", key).Scan(&id); err != nil {
-			return err
-		}
-		for _, p := range ps {
-			if _, err := t.exec(ctx, "INSERT INTO participants (conv, name, person) VALUES (?, ?, ?) ON CONFLICT (conv, name) DO NOTHING",
+		for i, p := range ps {
+			if i > 0 && p.Name == ps[i-1].Name {
+				continue
+			}
+			if _, err := t.exec(ctx, "INSERT INTO participants (conv, name, person) VALUES (?, ?, ?)",
 				id, p.Name, p.Person); err != nil {
 				return err
 			}
-			if _, err := t.exec(ctx, "INSERT INTO follows (name, conv, read_seq) VALUES (?, ?, 0) ON CONFLICT (name, conv) DO NOTHING",
+			if _, err := t.exec(ctx, "INSERT INTO follows (name, conv, read_seq) VALUES (?, ?, 0)",
 				p.Name, id); err != nil {
 				return err
 			}
@@ -228,12 +239,11 @@ func (s *Store) DirectConversationsOf(ctx context.Context, person string) ([]sto
 
 func (s *Store) setFlag(ctx context.Context, col string, conv int64, v bool) error {
 	return s.tx(ctx, func(t *txn) error {
-		n, err := t.changed(ctx, "UPDATE conversations SET "+col+" = ? WHERE id = ?", b2i(v), conv)
-		if err == nil && n == 0 {
-			// Unchanged rows may not count: does it exist?
-			var one int
-			err = notFound(t.row(ctx, "SELECT 1 FROM conversations WHERE id = ?", conv).Scan(&one))
+		var one int
+		if err := t.row(ctx, "SELECT 1 FROM conversations WHERE id = ?", conv).Scan(&one); err != nil {
+			return notFound(err)
 		}
+		_, err := t.exec(ctx, "UPDATE conversations SET "+col+" = ? WHERE id = ?", b2i(v), conv)
 		return err
 	})
 }
@@ -251,8 +261,15 @@ func (s *Store) SetQuiet(ctx context.Context, conv int64, quiet bool) error {
 // AddMember implements store.Store.
 func (s *Store) AddMember(ctx context.Context, conv int64, person, by string, at time.Time) error {
 	return s.tx(ctx, func(t *txn) error {
-		_, err := t.exec(ctx, `INSERT INTO members (conv, person, added_by, added_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT (conv, person) DO NOTHING`, conv, person, by, ms(at))
+		var one int
+		err := t.row(ctx, "SELECT 1 FROM members WHERE conv = ? AND person = ?", conv, person).Scan(&one)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err // a member already, or a failure
+		}
+		// If another transaction adds them first, the INSERT violates the
+		// key, and this one runs again.
+		_, err = t.exec(ctx, "INSERT INTO members (conv, person, added_by, added_at) VALUES (?, ?, ?, ?)",
+			conv, person, by, ms(at))
 		return err
 	})
 }
@@ -296,8 +313,14 @@ func (s *Store) Follow(ctx context.Context, name string, conv int64) error {
 		if err != nil {
 			return err
 		}
-		_, err = t.exec(ctx, "INSERT INTO follows (name, conv, read_seq) VALUES (?, ?, ?) ON CONFLICT (name, conv) DO NOTHING",
-			name, conv, last)
+		var one int
+		err = t.row(ctx, "SELECT 1 FROM follows WHERE name = ? AND conv = ?", name, conv).Scan(&one)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err // followed already, or a failure
+		}
+		// If another transaction follows first, the INSERT violates the key,
+		// and this one runs again.
+		_, err = t.exec(ctx, "INSERT INTO follows (name, conv, read_seq) VALUES (?, ?, ?)", name, conv, last)
 		return err
 	})
 }

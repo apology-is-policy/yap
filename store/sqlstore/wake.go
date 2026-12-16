@@ -14,18 +14,21 @@ func (s *Store) RegisterWaiter(ctx context.Context, name, session, id string, st
 	var state int
 	err := s.tx(ctx, func(t *txn) error {
 		state = store.WaiterSuperseded
+		// Hold the row while deciding: another waiter of this session may
+		// be registering at the same moment.
+		if _, err := t.exec(ctx, "UPDATE waiters SET seen = seen WHERE name = ? AND sess = ?", name, session); err != nil {
+			return err
+		}
 		var prev string
 		var prevStarted int64
 		err := t.row(ctx, "SELECT waiter, started FROM waiters WHERE name = ? AND sess = ?", name, session).Scan(&prev, &prevStarted)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			n, err := t.changed(ctx, `INSERT INTO waiters (name, sess, waiter, started, seen) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT (name, sess) DO NOTHING`, name, session, id, started, ms(at))
-			if err != nil {
+			// If another waiter registers first, the INSERT violates the
+			// key, and this one runs again.
+			if _, err := t.exec(ctx, "INSERT INTO waiters (name, sess, waiter, started, seen) VALUES (?, ?, ?, ?, ?)",
+				name, session, id, started, ms(at)); err != nil {
 				return err
-			}
-			if n == 0 {
-				return errConflict // registered meanwhile; look again
 			}
 			state = store.WaiterCurrent
 			return nil
@@ -34,13 +37,9 @@ func (s *Store) RegisterWaiter(ctx context.Context, name, session, id string, st
 		case prevStarted > started || (prevStarted == started && prev > id):
 			return nil // the newer waiter wins: later start, then the larger ID
 		}
-		n, err := t.changed(ctx, "UPDATE waiters SET waiter = ?, started = ?, seen = ? WHERE name = ? AND sess = ? AND waiter = ?",
-			id, started, ms(at), name, session, prev)
-		if err != nil {
+		if _, err := t.exec(ctx, "UPDATE waiters SET waiter = ?, started = ?, seen = ? WHERE name = ? AND sess = ?",
+			id, started, ms(at), name, session); err != nil {
 			return err
-		}
-		if n == 0 {
-			return errConflict // replaced meanwhile; look again
 		}
 		state = store.WaiterCurrent
 		if prev != id {
@@ -118,15 +117,31 @@ func (s *Store) ClaimWakes(ctx context.Context, name, session string, since, at 
 }
 
 // claim marks one pending notice as woken by session. Of waiters claiming
-// at once, exactly one changes the row and gets true.
+// at once, exactly one finds it pending and gets true.
 func (s *Store) claim(ctx context.Context, name, session string, msg int64, at time.Time) (bool, error) {
 	var won bool
 	err := s.tx(ctx, func(t *txn) error {
-		n, err := t.changed(ctx, `UPDATE notices SET wake = ?, woken_at = ?, woken_session = ?
-			WHERE name = ? AND msg = ? AND wake = ? AND acked = 0`,
-			store.WakeDone, ms(at), session, name, msg, store.WakePending)
-		won = n == 1
-		return err
+		won = false
+		// Hold the notice while deciding: other waiters may claim it at the
+		// same moment.
+		if _, err := t.exec(ctx, "UPDATE notices SET wake = wake WHERE name = ? AND msg = ?", name, msg); err != nil {
+			return err
+		}
+		var wake string
+		var acked int
+		err := t.row(ctx, "SELECT wake, acked FROM notices WHERE name = ? AND msg = ?", name, msg).Scan(&wake, &acked)
+		switch {
+		case errors.Is(err, sql.ErrNoRows) || err == nil && (wake != store.WakePending || acked != 0):
+			return nil // gone, claimed or read
+		case err != nil:
+			return err
+		}
+		if _, err := t.exec(ctx, "UPDATE notices SET wake = ?, woken_at = ?, woken_session = ? WHERE name = ? AND msg = ?",
+			store.WakeDone, ms(at), session, name, msg); err != nil {
+			return err
+		}
+		won = true
+		return nil
 	})
 	return won, err
 }

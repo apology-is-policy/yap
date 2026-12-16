@@ -66,32 +66,38 @@ func TestSQLiteShared(t *testing.T) {
 }
 
 // Processes that start together on a new database take turns creating the
-// schema.
+// schema, also through strict connections.
 func TestConcurrentStart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "yap.db")
-	var wg sync.WaitGroup
-	errs := make(chan error, 6)
-	for range 6 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			db, err := sqlstore.OpenSQLite(path)
-			if err != nil {
-				errs <- err
-				return
-			}
-			s, err := sqlstore.New(context.Background(), db, shared(), nil)
-			if err != nil {
-				errs <- err
-				return
-			}
-			s.Close()
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Error(err)
+	for _, strict := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "yap.db")
+		var wg sync.WaitGroup
+		errs := make(chan error, 6)
+		for range 6 {
+			wg.Go(func() {
+				open := sqlstore.OpenSQLite
+				if strict {
+					open = func(path string) (*sql.DB, error) {
+						return strictDB("sqlite", sqlstore.SQLiteDSN(path), sql.LevelDefault)
+					}
+				}
+				db, err := open(path)
+				if err != nil {
+					errs <- err
+					return
+				}
+				s, err := sqlstore.New(context.Background(), db, shared(), nil)
+				if err != nil {
+					errs <- err
+					return
+				}
+				s.Close()
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("strict %v: %v", strict, err)
+		}
 	}
 }
 
@@ -206,5 +212,58 @@ func TestPostgres(t *testing.T) {
 			New:     func(t *testing.T) store.Store { return polling(t, fresh(t)) },
 			Replica: func(t *testing.T, s store.Store) store.Store { return polling(t, dsns[s]) },
 		})
+	})
+	// Postgres as a database with optimistic concurrency behaves: every
+	// transaction reads one snapshot, and fails when another transaction
+	// changed a row that it writes, or inserted a key that it inserts. On
+	// strict connections, with events through the events table and schema
+	// statements outside transactions.
+	optimistic := func(t *testing.T, dsn string) (store.Store, error) {
+		db, err := strictDB("pgx", dsn, sql.LevelRepeatableRead)
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(20)
+		d := sqlstore.Postgres(dsn)
+		d.Notify, d.Listen = "", nil
+		d.DDLInTransaction = false
+		d.PollInterval = 20 * time.Millisecond
+		return sqlstore.New(t.Context(), db, d, nil)
+	}
+	t.Run("Optimistic", func(t *testing.T) {
+		open := func(t *testing.T, dsn string) store.Store {
+			s, err := optimistic(t, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dsns[s] = dsn
+			return s
+		}
+		storetest.Run(t, storetest.Factory{
+			New:     func(t *testing.T) store.Store { return open(t, fresh(t)) },
+			Replica: func(t *testing.T, s store.Store) store.Store { return open(t, dsns[s]) },
+		})
+	})
+	// Replicas that start together on a new database take turns creating
+	// the schema.
+	t.Run("OptimisticStart", func(t *testing.T) {
+		dsn := fresh(t)
+		var wg sync.WaitGroup
+		errs := make(chan error, 6)
+		for range 6 {
+			wg.Go(func() {
+				s, err := optimistic(t, dsn)
+				if err != nil {
+					errs <- err
+					return
+				}
+				s.Close()
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
 	})
 }

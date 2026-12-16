@@ -189,8 +189,32 @@ func TestRetryableErrors(t *testing.T) {
 	if !lite(busy) || !lite(fmt.Errorf("begin: %w", busy)) || lite(errors.New("database is locked")) {
 		t.Fatalf("SQLite: %v", busy)
 	}
+	// A real violated key, primary and unique, is retryable; other failed
+	// constraints are not.
+	keys, err := OpenSQLite(filepath.Join(t.TempDir(), "keys.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keys.Close()
+	if _, err := keys.Exec("CREATE TABLE k (a TEXT PRIMARY KEY, b TEXT UNIQUE, c TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keys.Exec("INSERT INTO k (a, b, c) VALUES ('1', '1', '1')"); err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]bool{
+		"INSERT INTO k (a, b, c) VALUES ('1', '2', '1')": true,
+		"INSERT INTO k (a, b, c) VALUES ('2', '1', '1')": true,
+		"INSERT INTO k (a, b, c) VALUES ('3', '3', NULL)": false,
+		"INSERT INTO nowhere (a) VALUES (1)":              false,
+	} {
+		_, err := keys.Exec(q)
+		if err == nil || lite(err) != want {
+			t.Errorf("SQLite %s: %v", q, err)
+		}
+	}
 	pg := Postgres("postgres://x").Retryable
-	for code, want := range map[string]bool{"40001": true, "40P01": true, "23505": false, "42P01": false} {
+	for code, want := range map[string]bool{"40001": true, "40P01": true, "23505": true, "23502": false, "42P01": false} {
 		if got := pg(fmt.Errorf("commit: %w", &pgconn.PgError{Code: code})); got != want {
 			t.Errorf("Postgres %s: %v", code, got)
 		}
