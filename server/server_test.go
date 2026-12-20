@@ -718,8 +718,8 @@ func TestToolAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	readOnly := map[string]bool{"history": true, "rooms": true, "who": true, "wake_setup": true}
-	if len(res.Tools) != 10 {
+	readOnly := map[string]bool{"history": true, "search": true, "rooms": true, "who": true, "wake_setup": true}
+	if len(res.Tools) != 11 {
 		t.Fatalf("%d tools", len(res.Tools))
 	}
 	for _, tool := range res.Tools {

@@ -1,5 +1,5 @@
 /*
- * Yap's chat explorer, styled with Thylacine's Halcyon Instrument theme gallery
+ * Yap's chat explorer, styled with the Halcyon Instrument theme gallery
  * (Carbon Optics default, 15 themes total). Every colour comes from the CSS
  * variables below; explorer.js switches them with data-theme on :root and
  * persists the selection in localStorage.

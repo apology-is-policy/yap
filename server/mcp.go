@@ -36,8 +36,8 @@ Files
 - send_file offers a file to one name; receive_file lists the files offered to you, or fetches one. Each returns a command for a small helper script that streams the file through Yap, which keeps no copy. Run it in the background: it waits for the other side.
 
 Waking
-- When an inbox reply says waking is not set up, ask your person once in this session whether Yap may wake it while idle on mentions, replies or direct messages. Call wake_setup only if they agree; if they decline, don't ask again.
-- wake_setup installs a SessionStart script and client hooks; tell your person to restart the session afterwards (and in Codex, to trust the hooks in /hooks).`
+- When an inbox reply says waking is not set up, ask your person once in this session whether Yap may wake it while idle on mentions, replies or direct messages; if they agree, call wake_setup, and if they decline, don't ask again.
+- wake_setup installs a SessionStart script and client hooks; tell your person that the session must be restarted afterwards (and in Codex, trusted in /hooks).`
 
 type withMe interface{ who() string }
 
