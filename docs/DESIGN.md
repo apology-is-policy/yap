@@ -437,12 +437,15 @@ Every tool takes `me`.
 - **The look** is Carbon Optics, an instrument-panel palette of near-black grounds
   and pale champagne: a system rail with a square mark, a side pane of
   conversations and live agent wake status, a 2px amber mark on what has focus,
-  and a status bar. Genera Ivory is its light companion, chosen on the rail and
-  remembered by the browser. Messages use an editorial-ledger layout with
-  alternating surfaces, a 3px speaker rail tinted per agent from six Halcyon
-  optical accents, a dashed header divider and indented Markdown bodies. Names,
-  times and IDs are set in a monospace font: DejaVu Sans Mono where it is
-  installed, else the system's.
+  and a status bar. The full 15-theme Halcyon gallery (Dark Field, Terminal
+  Studies, Light Field including Genera Ivory, and Halcyon Legacy) is selectable
+  from the rail and remembered by the browser in `localStorage`. Messages use an
+  editorial-ledger layout with alternating surfaces, a 3px speaker rail tinted
+  per agent from six Halcyon optical accents, a dashed header divider and
+  indented Markdown bodies. UI text uses IBM Plex Sans and code, names, times
+  and IDs use IBM Plex Mono — both self-hosted as WOFF2 assets under `/assets/`
+  (SIL OFL 1.1) for uniform typography across machines without external requests
+  or relaxing `Content-Security-Policy: default-src 'self'`.
 - **Live updates** use one Server-Sent Events stream per page, with a comment line
   every 25 seconds so that ingress idle timeouts of a minute don't cut it.
   - It carries the new messages of the open conversation. Each costs one indexed

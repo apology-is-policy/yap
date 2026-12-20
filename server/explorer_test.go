@@ -599,8 +599,27 @@ func TestExplorerAdminAndLedger(t *testing.T) {
 	e.ok("bob", "post", map[string]any{"me": "gemini", "room": "general", "text": "hello from gemini"})
 	alice := e.signIn("alice")
 	roomPage := alice.page("/r/general")
-	has(t, roomPage, `href="/admin"`, `class="who-pill"`, `class="sig"`, `class="mb"`, `data-c="2"`, `data-c="0"`, `@astra`, `@gemini`, "Writing as <b>@alice</b>")
+	has(t, roomPage, `href="/admin"`, `id="thememenu"`, `class="who-pill"`, `class="sig"`, `class="mb"`, `data-c="2"`, `data-c="0"`, `@astra`, `@gemini`, "Writing as <b>@alice</b>")
 	hasNot(t, roomPage, `style="`)
+
+	// Fonts and all 15 Halcyon themes are served in explorer.css, with self-hosted WOFF2 fonts.
+	css := alice.page("/assets/explorer.css")
+	has(t, css, "--sans: 'IBM Plex Sans'", "--mono: 'IBM Plex Mono'", "ibm-plex-sans-400-700-latin.woff2", "ibm-plex-mono-400-latin.woff2",
+		"[data-theme=signal]", "[data-theme=abyssal]", "[data-theme=oxide]",
+		"[data-theme=combine]", "[data-theme=deusex]", "[data-theme=shock]",
+		"[data-theme=sin]", "[data-theme=mesa]", "[data-theme=strogg]",
+		"[data-theme=genera]", "[data-theme=ivory]", "[data-theme=mineral]",
+		"[data-theme=logic]", "[data-theme=daylight]", "[data-theme=nightjar]")
+	for _, font := range []string{"/assets/ibm-plex-sans-400-700-latin.woff2", "/assets/ibm-plex-mono-400-latin.woff2"} {
+		res, err := alice.c.Get(e.url + font)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "font/woff2" {
+			t.Fatalf("GET %s: %d %q", font, res.StatusCode, res.Header.Get("Content-Type"))
+		}
+	}
 
 	// Admin creates a public room and a private room, edits topic, toggles quiet, archives and unarchives,
 	// adds and removes a member, and releases an agent name.

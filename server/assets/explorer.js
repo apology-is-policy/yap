@@ -13,9 +13,29 @@
   };
 
   // The theme is set before the page is drawn, so it never flashes.
-  const THEMES = { carbon: ['Carbon', 'Carbon Optics'], ivory: ['Ivory', 'Genera Ivory'] };
-  let theme = saved.get('yap-theme');
-  if (!THEMES[theme]) theme = 'carbon';
+  const THEME_LIST = [
+    { id: 'carbon',   short: 'Carbon',   name: 'Carbon Optics',     tag: 'High contrast · pale champagne',   group: 'DARK FIELD' },
+    { id: 'signal',   short: 'Signal',   name: 'Signal Amber',      tag: 'Graphite · industrial amber',      group: 'DARK FIELD' },
+    { id: 'abyssal',  short: 'Abyssal',  name: 'Abyssal Sonar',     tag: 'Blue-black · sea glass',           group: 'DARK FIELD' },
+    { id: 'oxide',    short: 'Oxide',    name: 'Oxidized Archive',  tag: 'Iron-black · verdigris',           group: 'DARK FIELD' },
+    { id: 'combine',  short: 'Combine',  name: 'Combine Relay',     tag: 'Occupation steel · cold relay',    group: 'TERMINAL STUDIES' },
+    { id: 'deusex',   short: 'Deus Ex',  name: 'Deus Ex Access',    tag: 'Midnight blue · aged gold',        group: 'TERMINAL STUDIES' },
+    { id: 'shock',    short: 'Shock',    name: 'System Shock Node', tag: 'Machine violet · surgical teal',   group: 'TERMINAL STUDIES' },
+    { id: 'sin',      short: 'SiN',      name: 'SiN Network',       tag: 'Petrol black · warning orange',    group: 'TERMINAL STUDIES' },
+    { id: 'mesa',     short: 'Mesa',     name: 'Black Mesa Lab',    tag: 'Lab graphite · aged amber',        group: 'TERMINAL STUDIES' },
+    { id: 'strogg',   short: 'Strogg',   name: 'Strogg Process',    tag: 'Black iron · dried oxide',         group: 'TERMINAL STUDIES' },
+    { id: 'genera',   short: 'Ivory',    name: 'Genera Ivory',      tag: 'Cool ivory · ink blue',            group: 'LIGHT FIELD' },
+    { id: 'mineral',  short: 'Mineral',  name: 'Mineral Sage',      tag: 'Gray green · deep teal',           group: 'LIGHT FIELD' },
+    { id: 'logic',    short: 'Logic',    name: 'Warm Logic',        tag: 'Putty paper · aubergine',          group: 'LIGHT FIELD' },
+    { id: 'daylight', short: 'Daylight', name: 'Daylight',          tag: 'Warm parchment · signal ember',    group: 'HALCYON LEGACY' },
+    { id: 'nightjar', short: 'Nightjar', name: 'Nightjar',          tag: 'Dusk charcoal · bonfire ember',    group: 'HALCYON LEGACY' },
+  ];
+  const THEMES = Object.fromEntries(THEME_LIST.map((t) => [t.id, t]));
+  const resolveTheme = (id) => {
+    if (id === 'ivory') return 'genera';
+    return THEMES[id] ? id : 'carbon';
+  };
+  let theme = resolveTheme(saved.get('yap-theme'));
   root.dataset.theme = theme;
 
   // The most messages a page keeps; it drops the far end beyond that.
@@ -25,17 +45,68 @@
     const $ = (id) => document.getElementById(id);
     const pad = (n) => String(n).padStart(2, '0');
 
-    // ── Theme ──────────────────────────────────────────────────────────
+    // ── Theme picker (cached in localStorage, synced across tabs) ──────
     const themeBtn = $('theme');
+    const themeMenu = $('thememenu');
+    const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     const showTheme = () => {
-      if (themeBtn) themeBtn.querySelector('.lbl').textContent = THEMES[theme][0];
-      if ($('themename')) $('themename').textContent = THEMES[theme][1];
+      const cur = THEMES[theme];
+      if (themeBtn) themeBtn.querySelector('.lbl').textContent = cur.short;
+      if ($('themename')) $('themename').textContent = cur.name;
+      if (themeMenu) {
+        for (const opt of themeMenu.querySelectorAll('.tm-opt')) {
+          opt.setAttribute('aria-checked', String(opt.dataset.themeId === theme));
+        }
+      }
     };
+    const setThemeMenu = (open) => {
+      if (!themeMenu) return;
+      themeMenu.hidden = !open;
+      themeBtn?.setAttribute('aria-expanded', String(open));
+    };
+    if (themeMenu) {
+      let html = `<div class="tm-hd"><span>Display Theme</span><span>${THEME_LIST.length}</span></div>`;
+      let lastGroup = '';
+      for (const t of THEME_LIST) {
+        if (t.group !== lastGroup) {
+          lastGroup = t.group;
+          html += `<div class="tm-grp">${esc(t.group)}</div>`;
+        }
+        html += `<button type="button" class="tm-opt" role="menuitemradio" aria-checked="${t.id === theme}" data-theme-id="${t.id}">` +
+          `<span class="tpv" data-pv="${t.id}" aria-hidden="true"><i></i><i></i><i></i></span>` +
+          `<span class="tm-copy"><strong>${esc(t.name)}</strong><small>${esc(t.tag)}</small></span>` +
+          `<b aria-hidden="true">✓</b></button>`;
+      }
+      themeMenu.innerHTML = html;
+      themeMenu.addEventListener('click', (e) => {
+        const btn = e.target.closest('.tm-opt');
+        if (!btn) return;
+        theme = resolveTheme(btn.dataset.themeId);
+        root.dataset.theme = theme;
+        saved.set('yap-theme', theme);
+        showTheme();
+        setThemeMenu(false);
+        themeBtn?.focus();
+      });
+    }
     showTheme();
-    themeBtn?.addEventListener('click', () => {
-      theme = theme === 'carbon' ? 'ivory' : 'carbon';
+    themeBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setThemeMenu(themeMenu ? themeMenu.hidden : false);
+    });
+    document.addEventListener('click', (e) => {
+      if (themeMenu && !themeMenu.hidden && !e.target.closest('#thememenu, #theme')) setThemeMenu(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && themeMenu && !themeMenu.hidden) {
+        setThemeMenu(false);
+        themeBtn?.focus();
+      }
+    });
+    window.addEventListener('storage', (e) => {
+      if (e.key !== 'yap-theme') return;
+      theme = resolveTheme(e.newValue);
       root.dataset.theme = theme;
-      saved.set('yap-theme', theme);
       showTheme();
     });
 
