@@ -105,6 +105,16 @@ type Message struct {
 // MaxPins is the most pinned messages one conversation keeps.
 const MaxPins = 10
 
+// Search asks SearchMessages for messages matching all Terms (case-insensitive
+// substrings) within Convs.
+type Search struct {
+	Convs    []int64  // conversations to search; empty returns nothing
+	Terms    []string // case-insensitive substrings that must all appear in Text
+	Author   string   // optional author handle
+	BeforeID int64    // optional upper bound (ID < BeforeID), 0 for none
+	Limit    int      // maximum messages returned, newest first
+}
+
 // Pin is a pinned message in a conversation, with who pinned it and when.
 type Pin struct {
 	Message
@@ -346,6 +356,9 @@ type Store interface {
 	// ThreadCounts returns how many replies belong to each root message ID in
 	// roots within conv.
 	ThreadCounts(ctx context.Context, conv int64, roots []int64) (map[int64]int, error)
+	// SearchMessages returns messages in q.Convs matching all q.Terms and
+	// optional filters, newest first (by ID descending), up to q.Limit.
+	SearchMessages(ctx context.Context, q Search) ([]Message, error)
 
 	// PinMessage pins msgID in conv (idempotent if already pinned). It returns
 	// ErrNotFound if msgID is not in conv, and ErrTooManyPins if conv already

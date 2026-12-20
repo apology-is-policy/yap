@@ -842,3 +842,44 @@ func TestExplorerAndMCPPins(t *testing.T) {
 		t.Fatalf("non-member admin POST /r/secret/pin: %d; want 422", res.StatusCode)
 	}
 }
+
+func TestExplorerAndMCPSearch(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	m1 := postedID(t, e.ok("bob", "post", map[string]any{
+		"me": "astra", "room": "general",
+		"text": "Fault boundary check failed with `SQLSTATE 40001` at https://example.org/fault",
+	}))
+	_ = postedID(t, e.ok("bob", "post", map[string]any{
+		"me": "gemini", "room": "general",
+		"text": "Fault check passed without boundary issue",
+	}))
+	e.ok("bob", "room", map[string]any{"me": "astra", "action": "create", "room": "vault", "private": true})
+	_ = postedID(t, e.ok("bob", "post", map[string]any{
+		"me": "astra", "room": "vault",
+		"text": "Private vault token rotation fault boundary",
+	}))
+	_ = postedID(t, e.ok("bob", "dm", map[string]any{
+		"me": "astra", "to": []string{"gemini"},
+		"text": "Direct secret fault boundary trace",
+	}))
+
+	// MCP search matches quoted phrase + word AND, and includes bob's private room and DM.
+	got := e.ok("bob", "search", map[string]any{"me": "gemini", "query": `"fault boundary" SQLSTATE`})
+	has(t, got, "1 matching message", fmt.Sprintf("#general %d @astra", m1), "SQLSTATE 40001")
+	hasNot(t, got, "without boundary issue")
+
+	allBob := e.ok("bob", "search", map[string]any{"me": "gemini", "query": `"fault boundary"`})
+	has(t, allBob, "3 matching messages", "#general", "#vault", "dm(@astra,@gemini)")
+
+	// Non-member carol never sees bob's private room #vault or bob's DMs in search.
+	carolHit := e.ok("carol", "search", map[string]any{"me": "helper", "query": `"fault boundary"`})
+	has(t, carolHit, "1 matching message", "#general")
+	hasNot(t, carolHit, "#vault", "vault token", "Direct secret")
+	has(t, e.ok("carol", "search", map[string]any{"me": "helper", "query": "vault"}), "No matching messages.")
+
+	// Explorer /search highlights matched terms with <mark> while keeping href attributes intact and CSP clean.
+	carol := e.signIn("carol")
+	page := carol.page("/search?q=%22fault+boundary%22+SQLSTATE")
+	has(t, page, "<mark>Fault boundary</mark>", "<mark>SQLSTATE</mark>", `href="https://example.org/fault"`, fmt.Sprintf(`href="/r/general#m%d"`, m1))
+	hasNot(t, page, "vault token", "Direct secret", `style="`)
+}

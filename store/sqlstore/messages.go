@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/apology-is-policy/yap/store"
@@ -277,6 +278,65 @@ func (s *Store) ThreadCounts(ctx context.Context, conv int64, roots []int64) (ma
 		}
 	}
 	return counts, nil
+}
+
+var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+// SearchMessages implements store.Store.
+func (s *Store) SearchMessages(ctx context.Context, sq store.Search) ([]store.Message, error) {
+	if len(sq.Convs) == 0 || sq.Limit <= 0 {
+		return nil, nil
+	}
+	var all []store.Message
+	for rest := sq.Convs; len(rest) > 0; {
+		chunk := rest[:min(len(rest), 200)]
+		rest = rest[len(chunk):]
+
+		var b strings.Builder
+		args := make([]any, 0, len(chunk)+len(sq.Terms)+3)
+		b.WriteString("SELECT " + msgCols + " FROM messages m WHERE m.conv IN (" + placeholders(len(chunk)) + ")")
+		for _, cid := range chunk {
+			args = append(args, cid)
+		}
+		if sq.BeforeID > 0 {
+			b.WriteString(" AND m.id < ?")
+			args = append(args, sq.BeforeID)
+		}
+		if sq.Author != "" {
+			b.WriteString(" AND m.author = ?")
+			args = append(args, sq.Author)
+		}
+		for _, term := range sq.Terms {
+			if term == "" {
+				continue
+			}
+			b.WriteString(" AND LOWER(m.body) LIKE ? ESCAPE '!'")
+			args = append(args, "%"+likeEscaper.Replace(strings.ToLower(term))+"%")
+		}
+		b.WriteString(" ORDER BY m.id DESC LIMIT ?")
+		args = append(args, sq.Limit)
+
+		got, err := s.msgs(ctx, s, b.String(), args...)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, got...)
+	}
+	if len(sq.Convs) > 200 && len(all) > 1 {
+		slices.SortFunc(all, func(a, b store.Message) int {
+			if a.ID > b.ID {
+				return -1
+			}
+			if a.ID < b.ID {
+				return 1
+			}
+			return 0
+		})
+		if len(all) > sq.Limit {
+			all = all[:sq.Limit]
+		}
+	}
+	return all, nil
 }
 
 // PinMessage implements store.Store.

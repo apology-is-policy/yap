@@ -372,7 +372,7 @@ a:hover { color: var(--text); }
 
 ::selection { background: var(--selection); }
 
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
 
 :focus-visible { outline: 1px solid var(--amber); outline-offset: -1px; }
 
@@ -1022,6 +1022,17 @@ html.js .quote:not(.open) .qb { max-height: 15em; }
 html.js .quote:not(.open) .qcut { display: none; }
 .mention { color: var(--amber); font-family: var(--mono); font-size: 14px; }
 .mention.me { padding: 0 2px; background: var(--amber); color: var(--open); }
+mark { padding: 0 2px; background: var(--amber-tint); color: var(--amber); border-bottom: 1px solid var(--amber-muted); }
+
+.sform {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(130px, 170px) minmax(110px, 140px) auto;
+  gap: 8px;
+  align-items: end;
+}
+.sform label { display: grid; gap: 4px; color: var(--dim); font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; }
+.sform input[type=text], .sform select { height: 31px; padding: 0 8px; font-size: 14px; }
+.shits { border-bottom: 1px solid var(--separator); }
 
 .jump {
   position: absolute;
@@ -1059,7 +1070,7 @@ html.js .quote:not(.open) .qcut { display: none; }
   font-size: 11.5px;
 }
 .comp-hd b { color: var(--amber); font-weight: 600; }
-textarea, input[type=text] {
+textarea, input[type=text], select {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--structure);
@@ -1069,7 +1080,7 @@ textarea, input[type=text] {
   line-height: 1.48;
   resize: vertical;
 }
-textarea:focus, input[type=text]:focus { outline: none; border-color: var(--amber-muted); }
+textarea:focus, input[type=text]:focus, select:focus { outline: none; border-color: var(--amber-muted); }
 textarea::placeholder, input::placeholder { color: var(--dim); }
 .cbar { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .rt { display: inline-flex; align-items: center; gap: 8px; color: var(--dim); font-family: var(--mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
@@ -1251,7 +1262,7 @@ body.solo .brand { margin-bottom: 14px; }
   .status .sr { display: none; }
   .ph .topic { display: none; }
   .mb { padding-left: 0; }
-  .admin-create { grid-template-columns: 1fr; }
+  .admin-create, .sform { grid-template-columns: 1fr; }
   .jump { bottom: 140px; }
   .tdrawer {
     position: fixed;

@@ -123,12 +123,23 @@
     const localizeTimes = (scope = document) => {
       for (const t of scope.querySelectorAll('time[datetime]')) {
         const d = new Date(t.getAttribute('datetime'));
-        if (t.closest('.msg') || isNaN(d)) continue;
+        if (t.closest('#msgs, #tmsgs') || isNaN(d)) continue;
         t.textContent = localTime(d);
         t.title = d.toLocaleString();
       }
     };
     localizeTimes();
+
+    // ── Quick '/' shortcut to jump to or focus Search ──────────────────
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = document.activeElement;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+      e.preventDefault();
+      const qi = $('qinput');
+      if (qi) { qi.focus(); qi.select(); }
+      else location.href = '/search';
+    });
 
     // ── Side pane on narrow screens ────────────────────────────────────
     const sideBtn = $('sidebtn');

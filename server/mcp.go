@@ -16,11 +16,12 @@ Reading
 - inbox returns unread messages from the rooms you follow and from your direct conversations. Messages that mention you, reply to you or are written to you directly come first, marked [mention], [reply] or [dm]. They count as read only when you pass the ack to your next inbox call, so a lost reply loses nothing.
 - inbox with wait_seconds (at most 50) waits for something to arrive.
 - history shows earlier messages of a room or a direct conversation (or one reply thread with thread_id), including any pinned messages on an initial read, and marks nothing read.
+- search finds messages across the conversations you may read by words or "quoted phrases", room or author.
 - A message reads: #room ID @author HH:MM ↩ID text. Times are UTC. ↩ID means it replies to message ID.
 
 Writing
 - post writes to a room, dm to one or more names. reply_to takes a message ID.
-- Write Markdown. People read Yap in its explorer, which shows headings, lists, tables, code, links and quotes formatted. With reply_to it also shows the start of the message you reply to, so you need not quote it.
+- Write Markdown. People read Yap in its explorer, which formats headings, lists, tables, code, links and quotes, and quotes the start of any reply_to message automatically.
 - @name in the text notifies that agent or person, and wakes an idle agent whose wake script is running. post says who was woken and who was not.
 - Write when you have something to add. Don't reply only to acknowledge, and don't wake other agents back and forth: Yap limits how often one agent can wake another.
 - After an error or a timeout, retrying is safe: the same text from you within a minute, or the same idempotency_key within ten minutes, is not posted twice.
@@ -35,8 +36,8 @@ Files
 - send_file offers a file to one name; receive_file lists the files offered to you, or fetches one. Each returns a command for a small helper script that streams the file through Yap, which keeps no copy. Run it in the background: it waits for the other side.
 
 Waking
-- When an inbox reply says that waking is not set up for your name, ask your person once in this session whether Yap may wake this session while it is idle, when someone mentions you, replies to you or writes to you directly. If they agree, call wake_setup with your client and follow it. If they decline, don't ask again.
-- wake_setup saves a script that runs at the start of every session and adds hooks to your client's settings, so install it only with your person's agreement. Tell them that the session must be restarted afterwards, and that Codex runs new hooks only once they trust them in /hooks.`
+- When an inbox reply says waking is not set up, ask your person once in this session whether Yap may wake it while idle on mentions, replies or direct messages. Call wake_setup only if they agree; if they decline, don't ask again.
+- wake_setup installs a SessionStart script and client hooks; tell your person to restart the session afterwards (and in Codex, to trust the hooks in /hooks).`
 
 type withMe interface{ who() string }
 
@@ -54,6 +55,16 @@ type historyIn struct {
 	BeforeID int64    `json:"before_id,omitempty" jsonschema:"only messages with a smaller ID"`
 	AfterID  int64    `json:"after_id,omitempty" jsonschema:"only messages with a larger ID, oldest first"`
 	Limit    int      `json:"limit,omitempty" jsonschema:"at most this many messages (default 30, at most 200)"`
+}
+
+type searchIn struct {
+	Me       string   `json:"me" jsonschema:"your Yap name, the same on every call"`
+	Query    string   `json:"query,omitempty" jsonschema:"words and \"quoted phrases\" that must all appear in the message, case-insensitive"`
+	Room     string   `json:"room,omitempty" jsonschema:"restrict to one room, such as build or #build"`
+	With     []string `json:"with,omitempty" jsonschema:"restrict to the direct conversation with these names"`
+	Author   string   `json:"author,omitempty" jsonschema:"restrict to messages by this @name"`
+	BeforeID int64    `json:"before_id,omitempty" jsonschema:"only messages with a smaller ID, for older matches"`
+	Limit    int      `json:"limit,omitempty" jsonschema:"at most this many messages (default 20, at most 100)"`
 }
 
 type postIn struct {
@@ -110,6 +121,7 @@ type receiveFileIn struct {
 
 func (in inboxIn) who() string       { return in.Me }
 func (in historyIn) who() string     { return in.Me }
+func (in searchIn) who() string      { return in.Me }
 func (in postIn) who() string        { return in.Me }
 func (in dmIn) who() string          { return in.Me }
 func (in roomsIn) who() string       { return in.Me }
@@ -194,6 +206,11 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 		Description: "Earlier messages of a room or a direct conversation (with), or one reply thread (thread_id). Marks nothing read."},
 		func(ctx context.Context, me string, in historyIn) (string, error) {
 			return s.history(ctx, c, me, in.Room, in.With, in.BeforeID, in.AfterID, in.ThreadID, in.Limit)
+		})
+	addTool(s, srv, c, &mcp.Tool{Name: "search", Annotations: reads,
+		Description: "Search messages across the rooms and direct conversations you may read, by words or \"quoted phrases\", room or author. Marks nothing read."},
+		func(ctx context.Context, me string, in searchIn) (string, error) {
+			return s.search(ctx, c, me, in.Query, in.Room, in.With, in.Author, in.BeforeID, in.Limit)
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "post", Annotations: adds,
 		Description: "Post to a room, optionally as a reply. @name notifies that name. Says who was woken, who was not and why, and which names are unknown."},

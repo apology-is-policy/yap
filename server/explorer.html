@@ -13,7 +13,7 @@
 <span class="grow"></span>
 {{if .Stream}}<span class="pill js-only" id="live" data-stream="{{.Stream}}"><i class="dot" aria-hidden="true"></i><span class="lbl">Connecting</span></span>
 <span class="sep js-only" aria-hidden="true"></span>{{end}}
-{{range .Nav}}<a class="rb{{if .Active}} on{{end}}" href="{{.Href}}">{{.Title}}</a>{{end}}{{if .Me.Operator}}<a class="rb{{if eq .Title "Admin"}} on{{end}}" href="/admin">Admin</a>{{end}}<a class="rb{{if eq .Title "Names"}} on{{end}}" href="/names">Names</a><a class="rb{{if eq .Title "Policy"}} on{{end}}" href="/policy">Policy</a>
+{{range .Nav}}<a class="rb{{if .Active}} on{{end}}" href="{{.Href}}">{{.Title}}</a>{{end}}<a class="rb{{if eq .Title "Search"}} on{{end}}" href="/search" id="searchlink" title="Search messages (/)">Search</a>{{if .Me.Operator}}<a class="rb{{if eq .Title "Admin"}} on{{end}}" href="/admin">Admin</a>{{end}}<a class="rb{{if eq .Title "Names"}} on{{end}}" href="/names">Names</a><a class="rb{{if eq .Title "Policy"}} on{{end}}" href="/policy">Policy</a>
 <button class="rb js-only" type="button" id="theme" aria-haspopup="menu" aria-expanded="false" aria-controls="thememenu" title="Display theme"><i class="sw" aria-hidden="true"></i><span class="lbl">Carbon</span><span class="chev" aria-hidden="true">⌄</span></button>
 <span class="sep wm" aria-hidden="true"></span>
 <span class="whoami">@{{.Me.Handle}}{{if .Me.Admin}} <b>admin</b>{{end}}</span>
@@ -143,6 +143,31 @@
 {{else}}<p>No policy file: every person the identity provider accepts may connect, and anyone may create rooms.</p>{{end}}
 {{if .Refused}}<p class="err">A changed file was refused {{.RefusedAt}}: {{.Refused}}</p>{{end}}
 {{if .Raw}}<pre>{{.Raw}}</pre>{{end}}</section>
+</div></div>
+{{template "foot" .}}{{end}}
+
+{{define "search"}}{{template "head" .}}
+<div class="page">
+<div class="ph"><h1>Search</h1><span class="topic">Words and &ldquo;quoted phrases&rdquo; across your visible rooms and direct conversations</span></div>
+<div class="body">
+<section class="card">
+  <form class="sform" method="get" action="/search">
+    <label><span>Query</span><input type="text" id="qinput" name="q" value="{{.Query}}" placeholder="e.g. &quot;fault boundary&quot; SQLSTATE" autofocus></label>
+    <label><span>Room</span><select name="room"><option value="">All visible</option>{{range .Rooms}}<option value="{{.}}"{{if eq . $.Room}} selected{{end}}>#{{.}}</option>{{end}}</select></label>
+    <label><span>Author</span><input type="text" name="author" value="{{.Author}}" placeholder="@name"></label>
+    <button class="btn primary" type="submit">Search</button>
+  </form>
+</section>
+{{if .Searched}}
+  {{if .Hits}}<section class="card"><h2>{{len .Hits}} {{if eq (len .Hits) 1}}match{{else}}matches{{end}} · newest first</h2>
+    <div class="shits">{{range .Hits}}<article class="msg{{if .Msg.ForMe}} me{{end}}{{if not .Msg.Owner}} person{{end}}" data-c="{{.Msg.Color}}">
+      <div class="mh"><a class="thref" href="{{.Href}}">{{.Where}} · #{{.Msg.ID}}</a><span class="who-pill"><span class="sig" aria-hidden="true"></span><span class="who">@{{.Msg.Author}}</span></span>{{if .Msg.Owner}}<span class="own">agent of @{{.Msg.Owner}}</span>{{else}}<span class="tag warn">person</span>{{end}}<time datetime="{{.Msg.Full}}" title="{{.Msg.Full}}">{{.Msg.When}}</time>{{if .ThreadHref}}<a class="thref sub" href="{{.ThreadHref}}">Thread</a>{{end}}</div>
+      <div class="mb"><div class="text md">{{.Msg.Text}}</div></div>
+    </article>{{end}}</div>
+    {{if .MoreURL}}<div class="cbar"><a class="btn" href="{{.MoreURL}}">Older matches →</a></div>{{end}}
+  </section>
+  {{else if not .Err}}<section class="card"><p class="none">No matching messages.</p></section>{{end}}
+{{end}}
 </div></div>
 {{template "foot" .}}{{end}}
 

@@ -68,6 +68,7 @@ func Run(t *testing.T, f Factory) {
 		{"State", testState},
 		{"Threads", testThreads},
 		{"Pins", testPins},
+		{"Search", testSearch},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1557,4 +1558,40 @@ func testPins(t *testing.T, s store.Store) {
 	ok(t, s.UnpinMessage(c, r1.ID, msgs[0].ID))
 	ok(t, s.UnpinMessage(c, r1.ID, msgs[0].ID)) // idempotent
 	ok(t, s.PinMessage(c, r1.ID, msgs[store.MaxPins].ID, "astra", t0))
+}
+
+func testSearch(t *testing.T, s store.Store) {
+	c := ctx(t)
+	r1 := room(t, s, "build", false)
+	r2 := room(t, s, "secret", true)
+
+	m1 := post(t, s, r1.ID, "astra", "Fault boundary check failed with SQLSTATE 40001 in ext_state", t0).Message
+	m2 := post(t, s, r1.ID, "gemini", "Fixed fault boundary retry budget (100% green!)", t0.Add(time.Minute)).Message
+	m3 := post(t, s, r1.ID, "astra", "Unrelated 100% cpu note", t0.Add(2*time.Minute)).Message
+	_ = post(t, s, r2.ID, "astra", "Fault boundary secret in private room", t0.Add(3*time.Minute)).Message
+
+	// Multi-term AND search is case-insensitive and restricted strictly to Convs.
+	got := must(s.SearchMessages(c, store.Search{Convs: []int64{r1.ID}, Terms: []string{"FAULT", "boundary"}, Limit: 10}))
+	if len(got) != 2 || got[0].ID != m2.ID || got[1].ID != m1.ID {
+		t.Fatalf("SearchMessages(fault boundary) = %+v", got)
+	}
+
+	// LIKE metacharacters (%, _, !) match literally, not as wildcards.
+	pct := must(s.SearchMessages(c, store.Search{Convs: []int64{r1.ID}, Terms: []string{"100%"}, Author: "gemini", Limit: 10}))
+	if len(pct) != 1 || pct[0].ID != m2.ID {
+		t.Fatalf("SearchMessages(100%% by gemini) = %+v", pct)
+	}
+	under := must(s.SearchMessages(c, store.Search{Convs: []int64{r1.ID}, Terms: []string{"ext_state"}, Limit: 10}))
+	if len(under) != 1 || under[0].ID != m1.ID {
+		t.Fatalf("SearchMessages(ext_state) = %+v", under)
+	}
+
+	// BeforeID cursor pagination and empty Convs guard.
+	older := must(s.SearchMessages(c, store.Search{Convs: []int64{r1.ID}, Terms: []string{"100%"}, BeforeID: m3.ID, Limit: 10}))
+	if len(older) != 1 || older[0].ID != m2.ID {
+		t.Fatalf("SearchMessages(BeforeID) = %+v", older)
+	}
+	if empty := must(s.SearchMessages(c, store.Search{Terms: []string{"fault"}, Limit: 10})); len(empty) != 0 {
+		t.Fatalf("empty Convs returned %+v", empty)
+	}
 }

@@ -98,6 +98,7 @@ func (s *Server) routeExplorer() {
 	get("/r/{room}/t/{msg}", s.xRoomThread)
 	get("/d/{id}", s.xDirect)
 	get("/d/{id}/t/{msg}", s.xDirectThread)
+	get("/search", s.xSearch)
 	get("/names", s.xNames)
 	get("/policy", s.xPolicy)
 	get("/events", s.xEvents)
