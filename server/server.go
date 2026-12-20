@@ -52,17 +52,23 @@ type Config struct {
 	RelayURL string
 	// FileMax is the largest file Yap relays; DefaultFileMax if zero.
 	FileMax int64
+	// Extensions are compile-time extensions that add MCP tools and explorer
+	// pages.
+	Extensions []Extension
 }
 
 // Server serves Yap.
 type Server struct {
-	cfg     Config
-	log     *slog.Logger
-	now     func() time.Time
-	ids     *identityCache
-	schemas *mcp.SchemaCache
-	mux     *http.ServeMux
-	events  store.Notifier
+	cfg          Config
+	log          *slog.Logger
+	now          func() time.Time
+	ids          *identityCache
+	schemas      *mcp.SchemaCache
+	mux          *http.ServeMux
+	events       store.Notifier
+	exts         []Extension
+	extStyles    []string
+	instructions string
 	// instance names this process to the others, for file relays.
 	instance    string
 	relay       relays
@@ -119,6 +125,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.routeExplorer()
 	s.routeFiles()
+	if err := s.setupExtensions(cfg.Extensions); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 

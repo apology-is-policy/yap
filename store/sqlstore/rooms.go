@@ -258,6 +258,18 @@ func (s *Store) SetQuiet(ctx context.Context, conv int64, quiet bool) error {
 	return s.setFlag(ctx, "quiet", conv, quiet)
 }
 
+// SetTopic implements store.Store.
+func (s *Store) SetTopic(ctx context.Context, conv int64, topic string) error {
+	return s.tx(ctx, func(t *txn) error {
+		var one int
+		if err := t.row(ctx, "SELECT 1 FROM conversations WHERE id = ?", conv).Scan(&one); err != nil {
+			return notFound(err)
+		}
+		_, err := t.exec(ctx, "UPDATE conversations SET topic = ? WHERE id = ?", topic, conv)
+		return err
+	})
+}
+
 // AddMember implements store.Store.
 func (s *Store) AddMember(ctx context.Context, conv int64, person, by string, at time.Time) error {
 	return s.tx(ctx, func(t *txn) error {
@@ -270,6 +282,14 @@ func (s *Store) AddMember(ctx context.Context, conv int64, person, by string, at
 		// key, and this one runs again.
 		_, err = t.exec(ctx, "INSERT INTO members (conv, person, added_by, added_at) VALUES (?, ?, ?, ?)",
 			conv, person, by, ms(at))
+		return err
+	})
+}
+
+// RemoveMember implements store.Store.
+func (s *Store) RemoveMember(ctx context.Context, conv int64, person string) error {
+	return s.tx(ctx, func(t *txn) error {
+		_, err := t.exec(ctx, "DELETE FROM members WHERE conv = ? AND person = ?", conv, person)
 		return err
 	})
 }

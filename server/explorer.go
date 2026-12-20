@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"embed"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -104,13 +105,15 @@ func (s *Server) routeExplorer() {
 	post("/d/{id}/post", s.xPostDirect)
 	post("/dm", s.xNewDirect)
 	post("/names/{name}/release", s.xRelease)
+	s.routeAdmin()
 }
 
 // viewer is the person looking at the explorer.
 type viewer struct {
 	*caller
-	Handle string
-	Admin  bool
+	Handle   string
+	Admin    bool
+	Operator bool
 }
 
 // browser authenticates a browser: a sign-in page or a short explanation
@@ -144,7 +147,13 @@ func (s *Server) browser(h func(http.ResponseWriter, *http.Request, *viewer)) ht
 			s.problem(w, http.StatusForbidden, c.id.User+" is not admitted by this Yap's policy.")
 			return
 		}
-		h(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, c)), &viewer{caller: c, Handle: c.person.Handle, Admin: pol.IsAdmin(c.principal())})
+		adm := pol.IsAdmin(c.principal())
+		h(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, c)), &viewer{
+			caller:   c,
+			Handle:   c.person.Handle,
+			Admin:    adm,
+			Operator: adm || len(pol.Admins) == 0,
+		})
 	})
 }
 
@@ -164,8 +173,17 @@ type base struct {
 	CanSignOut bool
 	Err        string
 	Side       []sideGroup
+	Agents     []sideAgent
+	Nav        []navItem
+	Styles     []string
 	Stream     string // the page's event stream
 	Version, V string // Yap's version, and the assets'
+}
+
+type sideAgent struct {
+	Name    string
+	Color   int
+	Waiting bool
 }
 
 type sideGroup struct {
@@ -190,7 +208,12 @@ func (s *Server) page(r *http.Request, v *viewer, title, where string, active in
 	st := s.cfg.Store
 	_, login := s.cfg.Auth.(auth.Login)
 	b := base{Title: title, Context: where, Me: v, CanSignOut: login, Err: r.URL.Query().Get("err"),
-		Stream: "/events", Version: Version, V: assetVersion}
+		Styles: s.extStyles, Stream: "/events", Version: Version, V: assetVersion}
+	for _, ext := range s.exts {
+		if t := ext.Title(); t != "" {
+			b.Nav = append(b.Nav, navItem{Title: t, Href: "/x/" + ext.Name(), Active: title == t})
+		}
+	}
 	ns, err := st.PendingNotices(ctx, v.Handle, 200)
 	if err != nil {
 		return b, err
@@ -251,6 +274,25 @@ func (s *Server) page(r *http.Request, v *viewer, title, where string, active in
 		g.Items = append(g.Items, item(d, t))
 	}
 	b.Side = append(b.Side, g)
+	if allNames, err := st.Names(ctx); err == nil {
+		since := s.now().Add(-waitingFor)
+		for _, n := range allNames {
+			if n.Kind != store.KindAgent {
+				continue
+			}
+			w, _ := st.Waiting(ctx, n.Name, since)
+			b.Agents = append(b.Agents, sideAgent{Name: n.Name, Color: authorColor(n.Name), Waiting: w})
+		}
+		slices.SortStableFunc(b.Agents, func(a, b sideAgent) int {
+			if a.Waiting != b.Waiting {
+				if a.Waiting {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
 	return b, nil
 }
 
@@ -323,12 +365,20 @@ func rich(text, me string) template.HTML {
 type msgView struct {
 	ID, ReplyTo, Seq int64
 	Author           string
+	Color            int    // deterministic optical accent slot 0..5
 	Owner            string // whose agent wrote it; empty when a person did
 	When, Full       string
 	Text             template.HTML
 	ForMe            bool       // it mentions the viewer
 	Alt              bool       // every other message, by sequence number, is shaded
 	Quote            *quoteView // the start of the message it replies to
+}
+
+// authorColor maps an agent name deterministically to one of the six Halcyon
+// optical accent slots (0..5).
+func authorColor(n string) int {
+	sum := sha256.Sum256([]byte(n))
+	return int(binary.BigEndian.Uint64(sum[:8]) % 6)
 }
 
 type quoteView struct {
@@ -423,7 +473,7 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 		}
 		mv.people[m.Person] = h
 	}
-	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, Seq: m.Seq, Author: m.Author, When: mv.s.when(m.At),
+	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, Seq: m.Seq, Author: m.Author, Color: authorColor(m.Author), When: mv.s.when(m.At),
 		Full: stamp(m.At), Text: rich(m.Text, mv.me),
 		ForMe: slices.Contains(name.Mentions(m.Text), mv.me), Alt: m.Seq%2 == 0}
 	if h != "" && h != m.Author {
@@ -458,8 +508,46 @@ func excerpt(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
+func (s *Server) overviewCards(ctx context.Context, v *viewer) ([]template.HTML, bool, error) {
+	var cards []template.HTML
+	hasOverview := false
+	if len(s.exts) == 0 {
+		return nil, false, nil
+	}
+	host := &Host{s: s}
+	vw := s.toViewer(v)
+	for _, ext := range s.exts {
+		oe, ok := ext.(OverviewExtension)
+		if !ok {
+			continue
+		}
+		hasOverview = true
+		card, err := oe.OverviewHTML(ctx, host, vw)
+		if err != nil {
+			return nil, false, err
+		}
+		if card != "" {
+			cards = append(cards, card)
+		}
+	}
+	return cards, hasOverview, nil
+}
+
 func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 	ctx := r.Context()
+	cards, hasOverview, err := s.overviewCards(ctx, v)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if r.Header.Get("X-Yap-Fragment") == "1" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", pagePolicy)
+		for _, c := range cards {
+			w.Write([]byte(c))
+		}
+		return
+	}
 	type noticeView struct{ Kind, Where, Href, Author, When, Full, Excerpt string }
 	b, err := s.page(r, v, "Overview", "Overview", 0)
 	if err != nil {
@@ -469,8 +557,10 @@ func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 	data := struct {
 		base
 		Notices        []noticeView
+		Cards          []template.HTML
+		HasOverview    bool
 		Rooms, Directs []sideItem
-	}{base: b, Rooms: b.Side[0].Items, Directs: b.Side[1].Items}
+	}{base: b, Cards: cards, HasOverview: hasOverview, Rooms: b.Side[0].Items, Directs: b.Side[1].Items}
 	ns, err := s.cfg.Store.PendingNotices(ctx, v.Handle, 50)
 	if err != nil {
 		s.fail(w, err)
@@ -925,7 +1015,13 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 		case ev := <-events:
 			switch {
 			case ev.Kind == store.EvResync:
+				if len(s.exts) > 0 {
+					fmt.Fprint(w, "event: ext\ndata: *\n\n")
+				}
 				err = send()
+			case ev.Kind == store.EvState:
+				fmt.Fprintf(w, "event: ext\ndata: %s\n\n", ev.Name)
+				err = rc.Flush()
 			case ev.Kind == store.EvMessage:
 				if ev.Conv == c.ID {
 					err = send()

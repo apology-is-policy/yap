@@ -49,12 +49,15 @@
       const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
       return d.getFullYear() === now.getFullYear() ? md : `${d.getFullYear()}-${md}`;
     };
-    for (const t of document.querySelectorAll('time[datetime]')) {
-      const d = new Date(t.getAttribute('datetime'));
-      if (t.closest('.msg') || isNaN(d)) continue;
-      t.textContent = localTime(d);
-      t.title = d.toLocaleString();
-    }
+    const localizeTimes = (scope = document) => {
+      for (const t of scope.querySelectorAll('time[datetime]')) {
+        const d = new Date(t.getAttribute('datetime'));
+        if (t.closest('.msg') || isNaN(d)) continue;
+        t.textContent = localTime(d);
+        t.title = d.toLocaleString();
+      }
+    };
+    localizeTimes();
 
     // ── Side pane on narrow screens ────────────────────────────────────
     const sideBtn = $('sidebtn');
@@ -352,6 +355,24 @@
       es.addEventListener('activity', (e) => {
         const [c, seq] = e.data.split(' ');
         onActivity(c, Number(seq));
+      });
+      const refreshExt = async (target, url) => {
+        if (!target || target.contains(document.activeElement) || target.querySelector('details[open]')) return;
+        try {
+          const r = await fetch(url, { headers: { 'X-Yap-Fragment': '1' }, credentials: 'same-origin' });
+          if (!r.ok) return;
+          target.innerHTML = await r.text();
+          target.hidden = !target.innerHTML.trim();
+          localizeTimes(target);
+        } catch { /* next event or reload updates it */ }
+      };
+      es.addEventListener('ext', (e) => {
+        const page = $('ext-page');
+        if (page && (e.data === '*' || page.dataset.ext === e.data)) {
+          refreshExt($('ext-body'), location.pathname + location.search);
+        }
+        const cards = $('ext-cards');
+        if (cards) refreshExt(cards, '/');
       });
     }
 

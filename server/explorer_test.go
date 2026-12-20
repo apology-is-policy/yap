@@ -569,3 +569,68 @@ func TestExplorerReplies(t *testing.T) {
 	has(t, page, "sneaky", fmt.Sprintf(`<a class="re" href="#m%d">`, secret))
 	hasNot(t, page, "private words")
 }
+
+func TestExplorerAdminAndLedger(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "hello from astra"})
+	e.ok("bob", "rooms", map[string]any{"me": "gemini"})
+	// Register a live wake waiter for @astra so Admin and sidebar show it waiting.
+	if _, err := e.st.RegisterWaiter(t.Context(), "astra", "s1", "1-aa", time.Now().UnixMilli(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.ok("bob", "send_file", map[string]any{"me": "astra", "to": "gemini", "name": "trace.bin"})
+
+	// Non-admin (bob) does not see Admin and gets 403 on /admin and its POST routes.
+	bob := e.signIn("bob")
+	hasNot(t, bob.page("/"), `href="/admin"`)
+	if code, body := bob.get("/admin"); code != http.StatusForbidden || !strings.Contains(body, "restricted to policy admins") {
+		t.Fatalf("bob GET /admin: %d %q", code, body)
+	}
+	res, err := bob.c.PostForm(e.url+"/admin/rooms/create", url.Values{"room": {"nope"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob POST /admin/rooms/create: %d; want 403", res.StatusCode)
+	}
+
+	// Admin (alice) sees Editorial Ledger markup + sidebar Agents + Admin link, with no inline styles.
+	e.ok("bob", "post", map[string]any{"me": "gemini", "room": "general", "text": "hello from gemini"})
+	alice := e.signIn("alice")
+	roomPage := alice.page("/r/general")
+	has(t, roomPage, `href="/admin"`, `class="who-pill"`, `class="sig"`, `class="mb"`, `data-c="2"`, `data-c="0"`, `@astra`, `@gemini`, "Writing as <b>@alice</b>")
+	hasNot(t, roomPage, `style="`)
+
+	// Admin creates a public room and a private room, edits topic, toggles quiet, archives and unarchives,
+	// adds and removes a member, and releases an agent name.
+	admin := alice.page("/admin")
+	has(t, admin, "1 waiting", "@astra", "@gemini", "trace.bin")
+	hasNot(t, admin, `style="`)
+
+	alice.post("/admin/rooms/create", url.Values{"room": {"build"}, "topic": {"Kernel bring-up"}})
+	alice.post("/admin/rooms/create", url.Values{"room": {"bench"}, "topic": {"Private bench"}, "private": {"1"}, "quiet": {"1"}})
+	admin = alice.page("/admin")
+	has(t, admin, "#build", "Kernel bring-up", "#bench", "Private bench")
+
+	alice.post("/admin/rooms/build/topic", url.Values{"topic": {"Kernel & TLC"}})
+	alice.post("/admin/rooms/build/quiet", url.Values{"quiet": {"1"}})
+	alice.post("/admin/rooms/build/archive", url.Values{"archived": {"1"}})
+	has(t, alice.page("/r/build"), "Kernel &amp; TLC", "archived and takes no new messages")
+	alice.post("/admin/rooms/build/archive", url.Values{"archived": {"0"}})
+	has(t, alice.page("/r/build"), "<textarea")
+
+	// Add bob to private room #bench, verify access, then remove bob and verify refusal.
+	alice.post("/admin/rooms/bench/members/add", url.Values{"name": {"bob"}})
+	if code, _ := bob.get("/r/bench"); code != http.StatusOK {
+		t.Fatalf("bob after add to #bench: %d", code)
+	}
+	alice.post("/admin/rooms/bench/members/remove", url.Values{"person": {"token:bob"}})
+	if code, _ := bob.get("/r/bench"); code != http.StatusNotFound {
+		t.Fatalf("bob after remove from #bench: %d", code)
+	}
+
+	// Admin can release a claimed agent name.
+	alice.post("/admin/names/gemini/release", nil)
+	hasNot(t, alice.page("/admin"), `<b>@gemini</b>`)
+}

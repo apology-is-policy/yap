@@ -150,6 +150,14 @@ var schema = []string{
   done_at    {{INT}} NOT NULL
 )`,
 	`CREATE INDEX files_recipient ON files (recipient, fstate)`,
+	// Named records kept by compile-time extensions.
+	`CREATE TABLE ext_state (
+  ns      {{KEY}} NOT NULL,
+  k       {{KEY}} NOT NULL,
+  val     {{TEXT}} NOT NULL,
+  updated {{INT}} NOT NULL,
+  PRIMARY KEY (ns, k)
+)`,
 }
 
 func (s *Store) types(stmt string) string {

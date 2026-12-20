@@ -225,8 +225,17 @@ const (
 	EvMessage = 'm' // a message was appended to Conv, up to Seq
 	EvNotice  = 'n' // Name has a new notice
 	EvWaiter  = 'w' // a new waiter registered for Name
+	EvState   = 'x' // an extension changed state in namespace Name
 	EvResync  = 'r' // events may have been lost; everyone should look again
 )
+
+// StateEntry is one named record an extension keeps in the store.
+type StateEntry struct {
+	Namespace string
+	Key       string
+	Value     []byte
+	Updated   time.Time
+}
 
 // Event tells waiting requests that something changed.
 type Event struct {
@@ -289,9 +298,13 @@ type Store interface {
 	SetArchived(ctx context.Context, conv int64, archived bool) error
 	// SetQuiet marks a runtime room quiet or not.
 	SetQuiet(ctx context.Context, conv int64, quiet bool) error
+	// SetTopic updates a runtime room's topic.
+	SetTopic(ctx context.Context, conv int64, topic string) error
 
 	// AddMember lets a person into a runtime private room.
 	AddMember(ctx context.Context, conv int64, person, by string, at time.Time) error
+	// RemoveMember removes a person from a runtime private room.
+	RemoveMember(ctx context.Context, conv int64, person string) error
 	// IsMember reports whether a person is a member of a runtime room.
 	IsMember(ctx context.Context, conv int64, person string) (bool, error)
 	// Members returns the person IDs of a runtime room's members.
@@ -345,12 +358,26 @@ type Store interface {
 	// FilesTo returns the offers to name that are still open at now, neither
 	// delivered nor failed nor expired, oldest first.
 	FilesTo(ctx context.Context, name string, now time.Time) ([]File, error)
+	// RecentFiles returns the most recent file offers, newest first, up to limit.
+	RecentFiles(ctx context.Context, limit int) ([]File, error)
 	// UpdateFile reads an offer, lets fn change it and writes it back, in one
 	// transaction that holds the offer against other changes; fn may run
 	// again if the transaction is retried. An error from fn changes nothing
 	// and is returned. ID, Conv, From, Person, To, Name and Created stay as
 	// they are.
 	UpdateFile(ctx context.Context, id int64, fn func(f *File) error) (File, error)
+
+	// State returns the extension record (ns, key), or ErrNotFound.
+	State(ctx context.Context, ns, key string) (StateEntry, error)
+	// States returns all extension records in ns, sorted by key.
+	States(ctx context.Context, ns string) ([]StateEntry, error)
+	// UpdateState reads the extension record (ns, key) — nil when it does not
+	// exist — lets fn compute the next value, and writes it back (or deletes
+	// the record when fn returns nil) in one transaction that holds the key
+	// against concurrent changes; fn may run again if the transaction is
+	// retried. An error from fn changes nothing and is returned. Committing a
+	// change publishes EvState with Name set to ns.
+	UpdateState(ctx context.Context, ns, key string, at time.Time, fn func(cur []byte) ([]byte, error)) ([]byte, error)
 
 	// Events returns the notifier that carries this store's events, or nil
 	// if the store has none. Without one, Yap's waiting requests look again

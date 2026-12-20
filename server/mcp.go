@@ -91,7 +91,7 @@ type whoIn struct {
 
 type wakeSetupIn struct {
 	Me     string `json:"me" jsonschema:"your Yap name, the same on every call"`
-	Client string `json:"client" jsonschema:"claude or codex: the assistant you are"`
+	Client string `json:"client" jsonschema:"claude, codex or agy: the assistant you are"`
 }
 
 type sendFileIn struct {
@@ -158,8 +158,12 @@ func (s *Server) toolError(tool string, err error) error {
 }
 
 func (s *Server) mcpServer(c *caller) *mcp.Server {
+	inst := s.instructions
+	if inst == "" {
+		inst = Instructions
+	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "yap", Version: Version}, &mcp.ServerOptions{
-		Instructions: Instructions,
+		Instructions: inst,
 		SchemaCache:  s.schemas,
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 	})
@@ -237,6 +241,10 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 		func(ctx context.Context, me string, in receiveFileIn) (string, error) {
 			return s.receiveFile(ctx, me, in.ID)
 		})
+	et := &ExtTools{s: s, srv: srv, c: c}
+	for _, ext := range s.exts {
+		ext.Tools(srv, et)
+	}
 	return srv
 }
 

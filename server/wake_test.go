@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apology-is-policy/yap/auth/loopback"
 	"github.com/apology-is-policy/yap/auth/token"
 	"github.com/apology-is-policy/yap/server"
 	"github.com/apology-is-policy/yap/store"
@@ -149,8 +150,28 @@ func TestWakeSetup(t *testing.T) {
 	x := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "codex"})
 	has(t, x, "[[hooks.Stop.hooks]]", "async = true", "node ~/.yap/yap-wake.mjs codex "+e.url,
 		"[mcp_servers.yap]", `default_tools_approval_mode = "approve"`, "/hooks")
-	has(t, e.fails("bob", "wake_setup", map[string]any{"me": "bot", "client": "vim"}), "claude or codex")
+	a := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "agy"})
+	has(t, a, ".agents/hooks.json", "mcp(yap/*)", `"SessionStart"`,
+		"YAP_ME=bot node ~/.yap/yap-wake.mjs name --agy "+e.url,
+		"node ~/.yap/yap-wake.mjs agy "+e.url, "agentapi send-message")
+	has(t, e.fails("bob", "wake_setup", map[string]any{"me": "bot", "client": "vim"}), "claude, codex or agy")
 	has(t, c, "Set YAP_TOKEN_CMD to a command")
+
+	// With a tokenless provider (loopback), wake_setup says no token is needed.
+	dir := t.TempDir()
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(dir, "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	lp, err := loopback.New(loopback.Config{User: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := newEnvWith(t, st, lp, basePolicy)
+	la := le.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "agy"})
+	has(t, la, "needs no token")
+	hasNot(t, la, "Set YAP_TOKEN_CMD to a command")
 	res, err := http.Get(e.url + "/yap-wake.mjs")
 	if err != nil {
 		t.Fatal(err)
@@ -207,6 +228,19 @@ func TestWakeSetupTokenCommand(t *testing.T) {
 		out, err := exec.Command("sh", "-c", "printf %s "+quoted).Output()
 		if err != nil || string(out) != cmd {
 			t.Fatalf("the shell reads %s as %q (%v)", quoted, out, err)
+		}
+	}
+
+	a := e.ok("bob", "wake_setup", map[string]any{"me": "bot", "client": "agy"})
+	_, agyQuoted, ok := strings.Cut(a, "YAP_TOKEN_CMD=")
+	if !ok {
+		t.Fatalf("no YAP_TOKEN_CMD in agy setup:\n%s", a)
+	}
+	agyQuoted, _, _ = strings.Cut(agyQuoted, " in the environment")
+	if runtime.GOOS != "windows" {
+		out, err := exec.Command("sh", "-c", "printf %s "+agyQuoted).Output()
+		if err != nil || string(out) != cmd {
+			t.Fatalf("the shell reads %s as %q (%v)", agyQuoted, out, err)
 		}
 	}
 }
@@ -302,6 +336,73 @@ func TestWakeScriptCodex(t *testing.T) {
 	has(t, waitFile(2), "@c1 mentioned you")
 }
 
+func TestWakeScriptAgy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake agentapi is a shell script")
+	}
+	// Test against a loopback-authenticated server (no YAP_TOKEN or YAP_TOKEN_CMD).
+	dir := t.TempDir()
+	st, err := sqlstore.Open(t.Context(), "sqlite:"+filepath.Join(dir, "y.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	lp, err := loopback.New(loopback.Config{User: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnvWith(t, st, lp, basePolicy)
+	e.ok("bob", "rooms", map[string]any{"me": "gemini"})
+
+	bin := t.TempDir()
+	record := filepath.Join(bin, "calls")
+	os.WriteFile(filepath.Join(bin, "agentapi"), []byte("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> "+record+"\necho --- >> "+record+"\n"), 0o755)
+	_, _, stderr := script(t, []string{
+		"YAP_ME=gemini",
+		"YAP_TOKEN=",
+		"YAP_TOKEN_CMD=",
+		"ANTIGRAVITY_CONVERSATION_ID=conv-42",
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+	}, "", "agy", e.url)
+	time.Sleep(time.Second)
+	e.ok("bob", "post", map[string]any{"me": "claude", "room": "general", "text": "@gemini ready to review"})
+	waitFile := func(path string, n int) string {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			b, _ := os.ReadFile(path)
+			if strings.Count(string(b), "---") >= n {
+				return string(b)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("agentapi was called fewer than %d times; stderr %q", n, stderr)
+		return ""
+	}
+	got := waitFile(record, 1)
+	has(t, got, "send-message\n--title=Yap\nconv-42\nYap: @claude mentioned you in #general. Call the yap inbox tool with me gemini.\n---")
+	// It keeps waiting after a wake.
+	e.ok("bob", "post", map[string]any{"me": "codex", "room": "general", "text": "@gemini batch 290 is up"})
+	has(t, waitFile(record, 2), "@codex mentioned you")
+
+	// Fallback to ANTIGRAVITY_AGENTAPI_EXE when agentapi is not on PATH.
+	e.ok("bob", "rooms", map[string]any{"me": "gemini2"})
+	fbRecord := filepath.Join(t.TempDir(), "fb-calls")
+	fakeAgy := filepath.Join(t.TempDir(), "agy")
+	os.WriteFile(fakeAgy, []byte("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> "+fbRecord+"\necho --- >> "+fbRecord+"\n"), 0o755)
+	nodeDir := filepath.Dir(node(t))
+	_, _, stderr = script(t, []string{
+		"YAP_ME=gemini2",
+		"YAP_TOKEN=",
+		"YAP_TOKEN_CMD=",
+		"ANTIGRAVITY_CONVERSATION_ID=conv-99",
+		"ANTIGRAVITY_AGENTAPI_EXE=" + fakeAgy,
+		"PATH=" + nodeDir,
+	}, "", "agy", e.url)
+	time.Sleep(time.Second)
+	e.ok("bob", "post", map[string]any{"me": "claude", "room": "general", "text": "@gemini2 fallback test"})
+	has(t, waitFile(fbRecord, 1), "agentapi\nsend-message\n--title=Yap\nconv-99\nYap: @claude mentioned you in #general.")
+}
+
 func TestWakeScriptQuietExits(t *testing.T) {
 	node(t)
 	// Without YAP_ME it does nothing.
@@ -314,6 +415,32 @@ func TestWakeScriptQuietExits(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	has(t, out.String(), "Your Yap name is bot.")
+
+	// agy SessionStart mode emits strict camelCase JSON (or {} when YAP_ME is unset).
+	cmd, out, _ = script(t, []string{"YAP_ME="}, "", "name", "--agy")
+	if code := exitCode(t, cmd, 5*time.Second); code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("empty agy name: code %d, out %q", code, out)
+	}
+	cmd, out, _ = script(t, []string{"YAP_ME=@Gemini"}, "", "name", "--agy", "http://127.0.0.1:8080/")
+	if code := exitCode(t, cmd, 5*time.Second); code != 0 {
+		t.Fatalf("agy name exit %d", code)
+	}
+	var hookOut struct {
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	dec := json.NewDecoder(strings.NewReader(out.String()))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&hookOut); err != nil || len(hookOut.InjectSteps) != 1 {
+		t.Fatalf("agy hook JSON: %v\n%s", err, out)
+	}
+	has(t, hookOut.InjectSteps[0].SystemMessage.SystemMessage,
+		"Your Yap name is gemini.",
+		"YAP_ME=gemini exec node ~/.yap/yap-wake.mjs agy http://127.0.0.1:8080",
+		"IsDaemon=true")
 	// A newer waiter for the session makes it stop.
 	e := newEnv(t, basePolicy)
 	e.ok("bob", "rooms", map[string]any{"me": "bot"})

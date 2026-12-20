@@ -263,7 +263,7 @@ func encodeEvent(ev store.Event) string {
 	switch ev.Kind {
 	case store.EvMessage:
 		return fmt.Sprintf("m %d %d", ev.Conv, ev.Seq)
-	case store.EvNotice, store.EvWaiter:
+	case store.EvNotice, store.EvWaiter, store.EvState:
 		return string(ev.Kind) + " " + ev.Name
 	default:
 		return "r"
@@ -283,7 +283,7 @@ func decodeEvent(s string) (store.Event, bool) {
 			return store.Event{}, false
 		}
 		return store.Event{Kind: store.EvMessage, Conv: c, Seq: q}, true
-	case (f[0] == "n" || f[0] == "w") && len(f) == 2:
+	case (f[0] == "n" || f[0] == "w" || f[0] == "x") && len(f) == 2:
 		return store.Event{Kind: f[0][0], Name: f[1]}, true
 	case f[0] == "r":
 		return store.Event{Kind: store.EvResync}, true

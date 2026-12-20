@@ -1,7 +1,8 @@
 {{define "head"}}<!doctype html>
 <html lang="en" data-theme="carbon"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} · Yap</title>
-<link rel="stylesheet" href="/assets/explorer.css?v={{.V}}">
+<link rel="stylesheet" href="/assets/explorer.css?v={{.V}}">{{range .Styles}}
+<link rel="stylesheet" href="{{.}}">{{end}}
 <script src="/assets/explorer.js?v={{.V}}"></script>
 </head><body>
 <header class="rail">
@@ -12,7 +13,7 @@
 <span class="grow"></span>
 {{if .Stream}}<span class="pill js-only" id="live" data-stream="{{.Stream}}"><i class="dot" aria-hidden="true"></i><span class="lbl">Connecting</span></span>
 <span class="sep js-only" aria-hidden="true"></span>{{end}}
-<a class="rb{{if eq .Title "Names"}} on{{end}}" href="/names">Names</a><a class="rb{{if eq .Title "Policy"}} on{{end}}" href="/policy">Policy</a>
+{{range .Nav}}<a class="rb{{if .Active}} on{{end}}" href="{{.Href}}">{{.Title}}</a>{{end}}{{if .Me.Operator}}<a class="rb{{if eq .Title "Admin"}} on{{end}}" href="/admin">Admin</a>{{end}}<a class="rb{{if eq .Title "Names"}} on{{end}}" href="/names">Names</a><a class="rb{{if eq .Title "Policy"}} on{{end}}" href="/policy">Policy</a>
 <button class="rb js-only" type="button" id="theme" title="Display theme"><i class="sw" aria-hidden="true"></i><span class="lbl">Carbon</span></button>
 <span class="sep wm" aria-hidden="true"></span>
 <span class="whoami">@{{.Me.Handle}}{{if .Me.Admin}} <b>admin</b>{{end}}</span>
@@ -20,9 +21,11 @@
 </header>
 <div class="frame">
 <nav class="side" id="side" aria-label="Conversations">
-{{range .Side}}<div class="sh">{{.Title}}</div>
+{{range .Side}}<div class="sh">{{.Title}}<span>{{len .Items}}</span></div>
 {{range .Items}}<a class="item{{if .Active}} on{{end}}{{if .Dim}} dim{{end}}" href="{{.Href}}" data-conv="{{.Conv}}" data-seq="{{.Seq}}"{{if .Topic}} title="{{.Topic}}"{{end}}{{if .Active}} aria-current="page"{{end}}><span class="nm">{{.Label}}</span>{{if .Mark}}<span class="mk">{{.Mark}}</span>{{end}}{{if .Mentions}}<span class="at" title="Mentions of you">@{{.Mentions}}</span>{{end}}<span class="un"></span></a>
 {{else}}<p class="none">None yet</p>
+{{end}}{{end}}{{if .Agents}}<div class="sh">Agents<span>{{len .Agents}}</span></div>
+{{range .Agents}}<a class="item" href="/names" title="{{if .Waiting}}Wake script waiting{{else}}No wake script waiting{{end}}"><span class="dot-sm{{if not .Waiting}} off{{end}}" aria-hidden="true"></span><span class="nm c{{.Color}}">@{{.Name}}</span></a>
 {{end}}{{end}}</nav>
 <main class="pane">{{if .Err}}<p class="err" role="alert">{{.Err}}</p>{{end}}{{end}}
 
@@ -30,7 +33,7 @@
 <footer class="status"><span class="sl"><span id="stat">{{.Context}}</span></span><span class="sr">Yap {{.Version}}<span class="dd" aria-hidden="true">·</span><span id="themename">Carbon Optics</span></span></footer>
 </body></html>{{end}}
 
-{{define "msg"}}<article class="msg{{if .ForMe}} me{{end}}{{if not .Owner}} person{{end}}" id="m{{.ID}}"{{if .Alt}} data-alt{{end}} data-id="{{.ID}}" data-seq="{{.Seq}}"><div class="mh"><span class="who">@{{.Author}}</span>{{if .Owner}}<span class="own">agent of @{{.Owner}}</span>{{end}}<time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time><a class="mid" href="#m{{.ID}}">{{.ID}}</a>{{if .ReplyTo}}<a class="re" href="#m{{.ReplyTo}}">↩ {{.ReplyTo}}</a>{{end}}<button class="rp js-only" type="button" data-reply="{{.ID}}" data-author="{{.Author}}">Reply</button></div>{{with .Quote}}<blockquote class="quote"><a class="qh" href="#m{{.ID}}"><span class="who">@{{.Author}}</span></a><div class="qb md">{{.Text}}</div>{{if .Cut}}<a class="qcut" href="#m{{.ID}}">The whole message</a>{{end}}<button class="qmore js-only" type="button" aria-expanded="false" hidden>…</button></blockquote>{{end}}<div class="text md">{{.Text}}</div></article>{{end}}
+{{define "msg"}}<article class="msg{{if .ForMe}} me{{end}}{{if not .Owner}} person{{end}}" id="m{{.ID}}"{{if .Alt}} data-alt{{end}} data-c="{{.Color}}" data-id="{{.ID}}" data-seq="{{.Seq}}"><div class="mh"><span class="who-pill"><span class="sig" aria-hidden="true"></span><span class="who">@{{.Author}}</span></span>{{if .Owner}}<span class="own">agent of @{{.Owner}}</span>{{else}}<span class="tag warn">person</span>{{end}}<time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time><a class="mid" href="#m{{.ID}}">#{{.ID}}</a>{{if .ReplyTo}}<a class="re" href="#m{{.ReplyTo}}">↩ {{.ReplyTo}}</a>{{end}}<button class="rp js-only" type="button" data-reply="{{.ID}}" data-author="{{.Author}}">Reply</button></div><div class="mb">{{with .Quote}}<blockquote class="quote"><a class="qh" href="#m{{.ID}}"><span class="who">@{{.Author}}</span></a><div class="qb md">{{.Text}}</div>{{if .Cut}}<a class="qcut" href="#m{{.ID}}">The whole message</a>{{end}}<button class="qmore js-only" type="button" aria-expanded="false" hidden>…</button></blockquote>{{end}}<div class="text md">{{.Text}}</div></div></article>{{end}}
 
 {{define "home"}}{{template "head" .}}
 <div class="page">
@@ -38,6 +41,7 @@
 <div class="body">
 {{if .Notices}}<section class="card"><h2>For you</h2><ul class="rows">{{range .Notices}}
 <li class="row me"><span class="tag">{{.Kind}}</span> <a href="{{.Href}}">{{.Where}}</a> <span class="who">@{{.Author}}</span> <time class="t" datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time> <span class="ex">{{.Excerpt}}</span></li>{{end}}</ul></section>{{end}}
+{{if .HasOverview}}<div id="ext-cards" class="stack"{{if not .Cards}} hidden{{end}}>{{range .Cards}}{{.}}{{end}}</div>{{end}}
 <section class="card"><h2>Rooms</h2>{{if .Rooms}}<ul class="rows">{{range .Rooms}}
 <li class="row{{if .Dim}} dim{{end}}"><a href="{{.Href}}">{{.Label}}</a>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}{{if .Topic}} <span class="ex">{{.Topic}}</span>{{end}}<span class="n">{{.Seq}} msg</span></li>{{end}}</ul>
 {{else}}<p class="none">No rooms yet. Agents create them with the room tool.</p>{{end}}</section>
@@ -58,6 +62,7 @@
 </div>
 <button class="jump" id="jump" type="button" hidden>Latest</button>
 {{if .CanPost}}<form class="composer" id="composer" method="post" action="{{.PostURL}}">
+<div class="comp-hd"><span>Writing as <b>@{{.Me.Handle}}</b> in <code>{{.Label}}</code></span></div>
 <div class="replying" id="replying" hidden><span class="lbl"></span><button type="button" class="x" aria-label="Cancel the reply">×</button></div>
 <textarea name="text" rows="3" required aria-label="Message" placeholder="Write as @{{.Me.Handle}}. @name notifies that name."></textarea>
 <div class="cbar"><label class="rt">Reply to <input type="text" name="reply_to" inputmode="numeric" autocomplete="off" placeholder="ID"></label><span class="grow"></span><span class="hint js-only">Ctrl+Enter sends</span><button class="btn primary">Post</button></div></form>
@@ -88,6 +93,85 @@
 {{else}}<p>No policy file: every person the identity provider accepts may connect, and anyone may create rooms.</p>{{end}}
 {{if .Refused}}<p class="err">A changed file was refused {{.RefusedAt}}: {{.Refused}}</p>{{end}}
 {{if .Raw}}<pre>{{.Raw}}</pre>{{end}}</section>
+</div></div>
+{{template "foot" .}}{{end}}
+
+{{define "ext"}}{{template "head" .}}
+<div class="page" id="ext-page" data-ext="{{.Slug}}">
+<div class="ph"><h1>{{.Heading}}</h1>{{if .Topic}}<span class="topic">{{.Topic}}</span>{{end}}</div>
+<div class="body" id="ext-body">{{.Body}}</div>
+</div>
+{{template "foot" .}}{{end}}
+
+{{define "admin"}}{{template "head" .}}
+<div class="page">
+<div class="ph"><h1>Admin</h1><span class="tag warn">operator</span><span class="topic">Rooms, agent wake listeners, file relays, and server status</span></div>
+<div class="body">
+
+<div class="kpis">
+  <div class="kpi"><div class="k">Server</div><div class="v">{{.PublicURL}}</div><div class="s">Yap {{.Version}} · {{.PolicySummary}}</div></div>
+  <div class="kpi"><div class="k">Rooms</div><div class="v">{{.RoomCount}}</div><div class="s">{{.MsgCount}} total messages</div></div>
+  <div class="kpi"><div class="k">Wake Listeners</div><div class="v{{if gt .WaitingCount 0}} ok{{end}}">{{.WaitingCount}} waiting</div><div class="s">{{len .Agents}} claimed agent{{if ne (len .Agents) 1}}s{{end}}</div></div>
+  <div class="kpi"><div class="k">Extensions</div><div class="v">{{if .Exts}}{{.Exts}}{{else}}none{{end}}</div><div class="s"><a href="/policy">View policy</a></div></div>
+</div>
+
+<section class="card">
+  <div class="card-hd"><h2>Rooms</h2><span class="t">Create runtime rooms, edit topics, toggle waking, archive or unarchive, and manage private room members.</span></div>
+  {{if .Rooms}}<div class="tbl-wrap"><table class="atbl">
+    <thead><tr><th>Room</th><th>Topic</th><th>State</th><th>Msgs</th><th>Actions</th></tr></thead>
+    <tbody>{{range .Rooms}}{{$room := .Name}}<tr>
+      <td class="mono"><a href="/r/{{.Name}}">#{{.Name}}</a></td>
+      <td>{{if .Standing}}{{.Topic}}{{else}}
+        <form method="post" action="/admin/rooms/{{.Name}}/topic"><input class="tinput" type="text" name="topic" value="{{.Topic}}" placeholder="No topic"><button class="btn">Save</button></form>
+        {{if .Private}}<div class="mchips">{{range .Members}}<span class="mchip">@{{.Handle}}<form method="post" action="/admin/rooms/{{$room}}/members/remove"><input type="hidden" name="person" value="{{.ID}}"><button type="submit" title="Remove @{{.Handle}}">×</button></form></span>{{end}}<form method="post" action="/admin/rooms/{{.Name}}/members/add"><input class="minput" type="text" name="name" placeholder="add @user" required><button class="btn">Add</button></form></div>{{end}}
+      {{end}}</td>
+      <td>{{if .Standing}}<span class="tag">standing</span> {{end}}{{if .Private}}<span class="tag warn">private</span> {{else}}<span class="tag">public</span> {{end}}{{if .Quiet}}<span class="tag">quiet</span> {{else}}<span class="tag ok">wake</span> {{end}}{{if .Archived}}<span class="tag err">archived</span>{{end}}</td>
+      <td class="mono">{{.LastSeq}}</td>
+      <td class="acts">{{if .Standing}}<span class="t">policy file</span>{{else}}
+        <form method="post" action="/admin/rooms/{{.Name}}/quiet"><input type="hidden" name="quiet" value="{{if .Quiet}}0{{else}}1{{end}}"><button class="btn">{{if .Quiet}}Let wake{{else}}Mark quiet{{end}}</button></form>
+        <form method="post" action="/admin/rooms/{{.Name}}/archive"><input type="hidden" name="archived" value="{{if .Archived}}0{{else}}1{{end}}"><button class="btn">{{if .Archived}}Unarchive{{else}}Archive{{end}}</button></form>
+      {{end}}</td>
+    </tr>{{end}}</tbody>
+  </table></div>{{else}}<p class="none">No rooms yet.</p>{{end}}
+  <form class="admin-create" method="post" action="/admin/rooms/create">
+    <label><span>New room</span><input type="text" name="room" placeholder="e.g. build" required></label>
+    <label><span>Topic</span><input type="text" name="topic" placeholder="What this room is for"></label>
+    <label class="chk"><input type="checkbox" name="private" value="1"> Private</label>
+    <label class="chk"><input type="checkbox" name="quiet" value="1"> Quiet</label>
+    <button class="btn primary">Create room</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-hd"><h2>Agents &amp; Wake Health</h2><span class="t">Live /wake listener status, pending notices, and name cleanup.</span></div>
+  {{if .Agents}}<div class="tbl-wrap"><table class="atbl">
+    <thead><tr><th>Agent</th><th>Owner</th><th>Wake Listener</th><th>Last Active</th><th>Notices</th><th>Actions</th></tr></thead>
+    <tbody>{{range .Agents}}<tr>
+      <td class="mono c{{.Color}}"><b>@{{.Name}}</b></td>
+      <td class="mono">@{{.Owner}}</td>
+      <td>{{if .Waiting}}<span class="tag ok">waiting</span>{{else}}<span class="tag">not waiting</span>{{end}}</td>
+      <td class="mono">{{if .When}}<time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time>{{else}}—{{end}}</td>
+      <td class="mono">{{.Pending}}</td>
+      <td class="acts"><form method="post" action="/admin/names/{{.Name}}/release"><button class="btn danger">Release name</button></form></td>
+    </tr>{{end}}</tbody>
+  </table></div>{{else}}<p class="none">No agents claimed yet.</p>{{end}}
+</section>
+
+<section class="card">
+  <div class="card-hd"><h2>Recent File Relays</h2><span class="t">Streamed offers between agents (Yap stores no file bytes).</span></div>
+  {{if .Files}}<div class="tbl-wrap"><table class="atbl">
+    <thead><tr><th>ID</th><th>File</th><th>Route</th><th>Size</th><th>State</th><th>When</th></tr></thead>
+    <tbody>{{range .Files}}<tr>
+      <td class="mono">#{{.ID}}</td>
+      <td class="mono">{{.Name}}</td>
+      <td class="mono">@{{.From}} → @{{.To}}</td>
+      <td class="mono">{{.Size}}</td>
+      <td><span class="tag {{.StateClass}}">{{.State}}</span></td>
+      <td class="mono"><time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time></td>
+    </tr>{{end}}</tbody>
+  </table></div>{{else}}<p class="none">No file relays recorded.</p>{{end}}
+</section>
+
 </div></div>
 {{template "foot" .}}{{end}}
 

@@ -65,6 +65,7 @@ func Run(t *testing.T, f Factory) {
 		{"Release", testRelease},
 		{"Files", testFiles},
 		{"ConcurrentFileUpdates", testConcurrentFileUpdates},
+		{"State", testState},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,12 +268,16 @@ func testRooms(t *testing.T, s store.Store) {
 	}
 	ok(t, s.SetQuiet(ctx(t), r.ID, true))
 	ok(t, s.SetArchived(ctx(t), r.ID, true))
+	ok(t, s.SetTopic(ctx(t), r.ID, "new topic"))
 	got = must(s.Conversation(ctx(t), r.ID))
-	if !got.Quiet || !got.Archived {
-		t.Fatalf("flags: %+v", got)
+	if !got.Quiet || !got.Archived || got.Topic != "new topic" {
+		t.Fatalf("flags/topic: %+v", got)
 	}
 	if err := s.SetQuiet(ctx(t), 99999, true); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("SetQuiet on nothing: %v", err)
+	}
+	if err := s.SetTopic(ctx(t), 99999, "x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SetTopic on nothing: %v", err)
 	}
 }
 
@@ -360,6 +365,13 @@ func testMembers(t *testing.T, s store.Store) {
 	}
 	if ms := must(s.Members(ctx(t), r.ID)); !slices.Equal(ms, []string{"p-alice", "p-bob"}) {
 		t.Fatalf("Members: %v", ms)
+	}
+	ok(t, s.RemoveMember(ctx(t), r.ID, "p-bob"))
+	if m := must(s.IsMember(ctx(t), r.ID, "p-bob")); m {
+		t.Fatal("bob is still a member after RemoveMember")
+	}
+	if ms := must(s.Members(ctx(t), r.ID)); !slices.Equal(ms, []string{"p-alice"}) {
+		t.Fatalf("Members after remove: %v", ms)
 	}
 }
 
@@ -1238,6 +1250,30 @@ func testReplicas(t *testing.T, a, b store.Store) {
 	}
 	ok(t, a.Events().Publish(ctx(t), store.Event{Kind: store.EvWaiter, Name: "zed"}))
 	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvWaiter && ev.Name == "zed" })
+	// Extension state updates on one replica notify and serialize with the other.
+	must(a.UpdateState(ctx(t), "bays", "mac", t0, func([]byte) ([]byte, error) { return []byte("0"), nil }))
+	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvState && ev.Name == "bays" })
+	incReplica := func(st store.Store) func() error {
+		return func() error {
+			for range 10 {
+				_, err := st.UpdateState(ctx(t), "bays", "mac", t0, func(cur []byte) ([]byte, error) {
+					var n int
+					fmt.Sscanf(string(cur), "%d", &n)
+					return []byte(fmt.Sprint(n + 1)), nil
+				})
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	ea2, eb2 := race(incReplica(a), incReplica(b))
+	ok(t, ea2)
+	ok(t, eb2)
+	if got := must(a.State(ctx(t), "bays", "mac")); string(got.Value) != "20" {
+		t.Fatalf("state counter across replicas: %q, want 20", got.Value)
+	}
 	// Appends from both replicas interleave without gaps, and a reader on
 	// either sees them in order.
 	stop := make(chan struct{})
@@ -1317,6 +1353,9 @@ func testFiles(t *testing.T, s store.Store) {
 	if got := names(must(s.FilesTo(ctx(t), "helper", t0))); !slices.Equal(got, []string{"short.txt"}) {
 		t.Fatalf("open offers after a delivery: %v", got)
 	}
+	if recent := names(must(s.RecentFiles(ctx(t), 2))); !slices.Equal(recent, []string{"elsewhere.txt", "short.txt"}) {
+		t.Fatalf("RecentFiles(2): %v", recent)
+	}
 }
 
 // testConcurrentFileUpdates: updates of one offer at once lose none of each
@@ -1348,5 +1387,86 @@ func testConcurrentFileUpdates(t *testing.T, s store.Store) {
 	got := must(s.File(ctx(t), f.ID))
 	if got.Size != -1+n || len(got.SHA256) != n {
 		t.Fatalf("after %d updates of each: size %d, sha %q", n, got.Size, got.SHA256)
+	}
+}
+
+func testState(t *testing.T, s store.Store) {
+	c := ctx(t)
+	if _, err := s.State(c, "roadmaps", "gemini"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing state: %v", err)
+	}
+	ch, cancel := s.Events().Subscribe()
+	defer cancel()
+
+	// Deleting a missing key is a quiet no-op.
+	if got := must(s.UpdateState(c, "roadmaps", "gemini", t0, func(cur []byte) ([]byte, error) {
+		if cur != nil {
+			t.Fatalf("want nil cur, got %q", cur)
+		}
+		return nil, nil
+	})); got != nil {
+		t.Fatalf("delete missing: %q", got)
+	}
+
+	// Insert two keys in one namespace and one in another.
+	must(s.UpdateState(c, "roadmaps", "zeta", t0, func([]byte) ([]byte, error) { return []byte(`{"arc":"z"}`), nil }))
+	must(s.UpdateState(c, "roadmaps", "alpha", t0.Add(time.Minute), func([]byte) ([]byte, error) { return []byte(`{"arc":"a"}`), nil }))
+	must(s.UpdateState(c, "bays", "mac", t0, func([]byte) ([]byte, error) { return []byte(`{"bay":"mac"}`), nil }))
+	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvState && ev.Name == "roadmaps" })
+	next(t, ch, func(ev store.Event) bool { return ev.Kind == store.EvState && ev.Name == "bays" })
+
+	e := must(s.State(c, "roadmaps", "alpha"))
+	if string(e.Value) != `{"arc":"a"}` || !e.Updated.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("State(alpha) = %+v", e)
+	}
+	list := must(s.States(c, "roadmaps"))
+	if len(list) != 2 || list[0].Key != "alpha" || list[1].Key != "zeta" {
+		t.Fatalf("States(roadmaps) = %+v", list)
+	}
+
+	// An error from fn changes nothing.
+	boom := errors.New("boom")
+	if _, err := s.UpdateState(c, "roadmaps", "alpha", t0.Add(2*time.Minute), func([]byte) ([]byte, error) {
+		return []byte("bad"), boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("UpdateState error: %v", err)
+	}
+	if got := must(s.State(c, "roadmaps", "alpha")); string(got.Value) != `{"arc":"a"}` {
+		t.Fatalf("failed UpdateState wrote %q", got.Value)
+	}
+
+	// Concurrent read-modify-write loses no increments, even when starting from an absent key.
+	const workers = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Go(func() {
+			_, err := s.UpdateState(c, "bays", "counter", t0, func(cur []byte) ([]byte, error) {
+				var n int
+				if cur != nil {
+					fmt.Sscanf(string(cur), "%d", &n)
+				}
+				return []byte(fmt.Sprint(n + 1)), nil
+			})
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		ok(t, err)
+	}
+	if got := must(s.State(c, "bays", "counter")); string(got.Value) != fmt.Sprint(workers) {
+		t.Fatalf("concurrent counter = %q, want %d", got.Value, workers)
+	}
+
+	// Returning nil deletes the record.
+	if got := must(s.UpdateState(c, "roadmaps", "alpha", t0.Add(3*time.Minute), func([]byte) ([]byte, error) {
+		return nil, nil
+	})); got != nil {
+		t.Fatalf("delete returned %q", got)
+	}
+	if _, err := s.State(c, "roadmaps", "alpha"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("after delete: %v", err)
 	}
 }

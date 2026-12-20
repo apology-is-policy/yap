@@ -61,6 +61,27 @@ func (s *Store) FilesTo(ctx context.Context, name string, now time.Time) ([]stor
 	return out, rows.Err()
 }
 
+// RecentFiles implements store.Store.
+func (s *Store) RecentFiles(ctx context.Context, limit int) ([]store.File, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.query(ctx, "SELECT "+fileCols+" FROM files ORDER BY id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.File
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 // UpdateFile implements store.Store.
 func (s *Store) UpdateFile(ctx context.Context, id int64, fn func(f *store.File) error) (store.File, error) {
 	var out store.File

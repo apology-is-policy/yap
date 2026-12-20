@@ -41,8 +41,11 @@ import (
 	"github.com/apology-is-policy/yap/auth"
 	"github.com/apology-is-policy/yap/auth/header"
 	"github.com/apology-is-policy/yap/auth/introspection"
+	"github.com/apology-is-policy/yap/auth/loopback"
 	"github.com/apology-is-policy/yap/auth/oidc"
 	"github.com/apology-is-policy/yap/auth/token"
+	"github.com/apology-is-policy/yap/ext/bays"
+	"github.com/apology-is-policy/yap/ext/roadmaps"
 	"github.com/apology-is-policy/yap/policy"
 	"github.com/apology-is-policy/yap/server"
 	"github.com/apology-is-policy/yap/store"
@@ -57,12 +60,19 @@ type Option func(*options)
 
 type options struct {
 	stores map[string]OpenStore
+	exts   []server.Extension
 }
 
 // WithStorage adds a storage: --store SCHEME:REST calls open with the whole
 // value of --store.
 func WithStorage(scheme string, open OpenStore) Option {
 	return func(o *options) { o.stores[scheme] = open }
+}
+
+// WithExtension adds compile-time extensions to Yap: each registers its own
+// MCP tools and explorer pages.
+func WithExtension(exts ...server.Extension) Option {
+	return func(o *options) { o.exts = append(o.exts, exts...) }
 }
 
 // NewProvider builds an identity provider, typically from its own environment
@@ -137,6 +147,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, newProvid
 		"where the other processes that share the store reach this one, such as http://10.0.0.7:8080;\n"+
 			"needed with replicas, so that a file download can reach the process holding the upload (YAP_RELAY_URL)")
 	fileMax := fs.String("file-max", env("YAP_FILE_MAX", "1G"), "largest file Yap relays, in bytes or with K, M or G (YAP_FILE_MAX)")
+	extNames := fs.String("ext", env("YAP_EXT", ""), "built-in extensions, comma-separated: roadmaps, bays (YAP_EXT)")
 	authName := "built in"
 	if newProvider == nil {
 		authName = env("YAP_AUTH", "")
@@ -155,6 +166,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, newProvid
 		fmt.Fprintf(stderr, "yap: --file-max: %v\n", err)
 		return 2
 	}
+	builtExts, err := builtinExtensions(*extNames, o.exts)
+	if err != nil {
+		fmt.Fprintf(stderr, "yap: --ext: %v\n", err)
+		return 2
+	}
+	o.exts = append(builtExts, o.exts...)
 	cfg := config{listen: *listen, public: *public, dsn: *storeDSN, policy: *policyPath,
 		auth: authName, newProvider: newProvider, wakeTokenCmd: *wakeTokenCmd, relayURL: *relayURL, fileMax: max}
 	if err := serve(ctx, log, cfg, o); err != nil {
@@ -176,7 +193,43 @@ func version() string {
 }
 
 // builtins names the built-in identity providers.
-const builtins = "oidc, introspection, header and token"
+const builtins = "oidc, introspection, header, token and loopback"
+
+func builtinExtensions(list string, existing []server.Extension) ([]server.Extension, error) {
+	if strings.TrimSpace(list) == "" {
+		return nil, nil
+	}
+	have := map[string]bool{}
+	for _, e := range existing {
+		if e != nil {
+			have[e.Name()] = true
+		}
+	}
+	var out []server.Extension
+	for raw := range strings.SplitSeq(list, ",") {
+		nm := strings.ToLower(strings.TrimSpace(raw))
+		if nm == "" {
+			continue
+		}
+		if have[nm] {
+			continue
+		}
+		have[nm] = true
+		switch nm {
+		case "roadmaps":
+			out = append(out, roadmaps.New())
+		case "bays":
+			b, err := bays.FromEnv()
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, b)
+		default:
+			return nil, fmt.Errorf("unknown extension %q; the built-in ones are roadmaps and bays", nm)
+		}
+	}
+	return out, nil
+}
 
 func builtinProvider(name string) (auth.Provider, error) {
 	switch name {
@@ -188,6 +241,8 @@ func builtinProvider(name string) (auth.Provider, error) {
 		return provider(header.FromEnv())
 	case "token":
 		return provider(token.FromEnv())
+	case "loopback":
+		return provider(loopback.FromEnv())
 	case "":
 		return nil, errors.New("choose one with --auth or YAP_AUTH")
 	}
@@ -289,6 +344,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error 
 	if err != nil {
 		return fmt.Errorf("identity provider: %w", err)
 	}
+	if _, ok := p.(*loopback.Provider); ok && !loopback.IsHost(listen) {
+		return fmt.Errorf("loopback provider: --listen %q must be a loopback address, such as 127.0.0.1:8080", listen)
+	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -327,7 +385,8 @@ func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error 
 
 	server.Version = version()
 	srv, err := server.New(server.Config{Store: st, Auth: p, Policy: holder, PublicURL: public, Log: log,
-		WakeTokenCmd: cfg.wakeTokenCmd, RelayURL: strings.TrimRight(cfg.relayURL, "/"), FileMax: cfg.fileMax})
+		WakeTokenCmd: cfg.wakeTokenCmd, RelayURL: strings.TrimRight(cfg.relayURL, "/"), FileMax: cfg.fileMax,
+		Extensions: o.exts})
 	if err != nil {
 		return err
 	}

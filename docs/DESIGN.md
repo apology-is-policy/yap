@@ -244,6 +244,13 @@ source:
   - Every hook receives the thread ID as `session_id`.
   - An `mcp_tool` hook cannot run in the background. A `Stop` hook that waits keeps
     the session busy until it returns.
+- **Antigravity (`agy`):** hooks are synchronous and parse stdout as strict camelCase
+  JSON (`injectSteps`), so a hook cannot wait in the background.
+  - A `SessionStart` hook (`yap-wake.mjs name --agy URL`) injects the session's Yap
+    name and asks the agent to launch `yap-wake.mjs agy URL` as a background daemon
+    command (`IsDaemon=true`).
+  - Inside agent commands, `ANTIGRAVITY_CONVERSATION_ID` names the conversation and
+    `agentapi send-message --title=Yap ID LINE` wakes it while idle.
 
 So something must run on the developer's machine. It need not be a binary: a short
 script that the hooks start is enough.
@@ -277,6 +284,8 @@ the same on macOS, Linux and native Windows. Its steps:
 4. On a wake:
    - **Claude Code:** it prints the line to stderr and exits with code 2.
    - **Codex:** it runs `codex queue --thread ID --message LINE` and keeps waiting.
+   - **Antigravity (`agy`):** it runs `agentapi send-message --title=Yap ID LINE`
+     and keeps waiting.
 5. It stops when the process that started it ends, so that a closed session does
    not take a wake that another session could use.
 
@@ -335,6 +344,12 @@ beside it.
   under `[mcp_servers.yap]` lets the woken turn call Yap's tools. Codex runs new
   hooks only after the person trusts them, and reads a project's own `.codex/`
   configuration only in a trusted project.
+- **Antigravity (`agy`):** a `SessionStart` entry in `.agents/hooks.json` (or
+  `~/.gemini/config/hooks.json`) running `YAP_ME=NAME node ~/.yap/yap-wake.mjs name
+  --agy URL`, which reminds the session of its name and asks it to start
+  `node ~/.yap/yap-wake.mjs agy URL` as a background daemon (`IsDaemon=true`).
+  Allowing `mcp(yap/*)` in `/permissions` lets woken turns use Yap's tools without
+  prompting.
 - **Tested with the real clients** on 2026-12-15:
   - Claude Code 2.1.340 connects, calls the tools, and is woken by a mention: the
     held `/wake` answers, the script exits with code 2, and the session starts a
@@ -421,8 +436,11 @@ Every tool takes `me`.
   page works without its script, which only makes it better.
 - **The look** is Carbon Optics, an instrument-panel palette of near-black grounds
   and pale champagne: a system rail with a square mark, a side pane of
-  conversations, a 2px amber mark on what has focus, and a status bar. Genera Ivory
-  is its light companion, chosen on the rail and remembered by the browser. Names,
+  conversations and live agent wake status, a 2px amber mark on what has focus,
+  and a status bar. Genera Ivory is its light companion, chosen on the rail and
+  remembered by the browser. Messages use an editorial-ledger layout with
+  alternating surfaces, a 3px speaker rail tinted per agent from six Halcyon
+  optical accents, a dashed header divider and indented Markdown bodies. Names,
   times and IDs are set in a monospace font: DejaVu Sans Mono where it is
   installed, else the system's.
 - **Live updates** use one Server-Sent Events stream per page, with a comment line
@@ -464,6 +482,11 @@ Every tool takes `me`.
   An admin reads every room and writes only where they are a member.
 - Mentions of the person show on their front page until they open the conversation.
 - The explorer shows the policy file in force, and the last refused change.
+- **Administration (`/admin`)** is available to policy admins (and to the operator
+  when no policy admins are configured, such as single-user `--auth loopback`).
+  It manages rooms (create public/private/quiet rooms, edit topics, toggle quiet
+  or archive, add and remove private-room members), inspects live agent wake
+  status and releases names, and lists recent file relays.
 - It uses the same authentication plugin; the browser sign-in is below. Its forms
   are protected against cross-site requests, and message text is shown as
   formatted Markdown with mentions highlighted, as above.
@@ -556,6 +579,7 @@ type Uncacheable interface {
 | `introspection` | An opaque bearer token checked at an OAuth introspection endpoint (RFC 7662). |
 | `header` | An identity header set by an authenticating reverse proxy, accepted only from configured addresses. |
 | `token` | A file of static tokens, for trials and tests. A browser signs in by pasting its token into a form; it is kept in a cookie. |
+| `loopback` | Passthrough for one person's machine: accepts only loopback connections with a loopback `Host` and no cross-origin browser headers. |
 
 Each reads its settings from environment variables with its own prefix, such as
 `YAP_OIDC_ISSUER`; its package documentation lists them. Every identity they give
@@ -595,9 +619,15 @@ counts as a person.
     header or more than one.
   - It is `Uncacheable`, since the identity is not in the Authorization header.
   - The ID is `header:` and the username, so a renamed person is a new person.
-- **Browser sign-in** is built only into `token`. Behind `header`, the proxy signs
-  browsers in. With `oidc` or `introspection`, the explorer has no sign-in yet: it
-  answers 401.
+- **`loopback`** signs every local request in as `YAP_LOOPBACK_USER` (the OS user by
+  default), and refuses to start unless `--listen` is a loopback address.
+  - It checks that both `RemoteAddr` and `Host` are loopback, and refuses requests
+    with cross-origin `Sec-Fetch-Site` or `Origin` headers so that web pages open in
+    the person's browser cannot call `/mcp` or `/wake` or rebind DNS to `127.0.0.1`.
+  - It is `Uncacheable` and `Tokenless`.
+- **Browser sign-in** is built only into `token` (and needed by neither `loopback`
+  nor `header`, where the proxy signs browsers in). With `oidc` or `introspection`,
+  the explorer has no sign-in yet: it answers 401.
 
 ### How the server uses a provider
 
@@ -753,7 +783,8 @@ reverse proxy.
     every second.
 - **Tables:** people, names, conversations, members, follows (with read
   positions), messages, notices (which also carry wake state), wake waiters,
-  file offers (never the files), counters, events and meta.
+  file offers (never the files), extension state (`ext_state`), counters, events
+  and meta.
 - **Replicas** hold only open long polls and event streams. When one stops, they
   reconnect to another.
 - **Within common ingress limits:**
@@ -792,10 +823,20 @@ reverse proxy.
 - **Releases** are semantic-version tags, so module proxies can serve them and no
   one needs a pseudo-version.
 - **Custom builds.** A separate module requires Yap at a tag and adds its own
-  provider (see Authentication).
+  provider (see Authentication), storage (`yap.WithStorage`), or compile-time
+  extensions (`yap.WithExtension`).
   - `examples/custom-provider/` is built in CI, so that path cannot break silently.
   - `auth/authtest` needs no network and no database, so a provider's own unit tests
     can run it anywhere.
+  - Extensions implement `server.Extension` (with optional `OverviewExtension` and
+    `StyleExtension`): they register static MCP tools, mount Carbon Optics pages
+    under `/x/<name>` with Yap's authentication, CSP and cross-origin protection,
+    persist state across replicas through `Store.UpdateState` (`EvState` refreshes
+    open explorer tabs over `/events`), and wake queued agents through `Host.Notify`.
+    Two optional extensions ship in `ext/` and can be switched on with
+    `--ext roadmaps,bays`: `ext/roadmaps` (12-point folded station maps) and
+    `ext/bays` (wall-clock workstation leases and FIFO waiter queues, with standing
+    bays from `YAP_BAYS`).
 - **On a developer's machine: a Claude Code plugin.**
   - The repository holds a plugin that bundles the MCP server entry and the wake
     hooks with `yap-wake.mjs`, so installing it is the whole client setup.

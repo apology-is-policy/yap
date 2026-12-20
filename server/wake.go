@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apology-is-policy/yap/auth"
 	"github.com/apology-is-policy/yap/store"
 )
 
@@ -174,6 +175,7 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
    Its SHA-256 must be %[3]s.
 
 `, me, url, sum)
+	_, tokenless := s.cfg.Auth.(auth.Tokenless)
 	tokenEnv := ""
 	if cmd := s.cfg.WakeTokenCmd; cmd != "" {
 		fmt.Fprintf(&b, `2. The script gets its token by running %s, which prints a bearer token for Yap. Your person must be signed in to it; the script asks it again for each new token and waits while it fails. It gets the command from YAP_TOKEN_CMD, set below.
@@ -183,6 +185,9 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
 		enc.SetEscapeHTML(false)
 		enc.Encode(cmd)
 		tokenEnv = `, "YAP_TOKEN_CMD": ` + strings.TrimSpace(q.String())
+	} else if tokenless {
+		b.WriteString(`2. This Yap trusts loopback connections, so the script needs no token.
+`)
 	} else {
 		b.WriteString(`2. The script needs a bearer token for Yap. Set YAP_TOKEN_CMD to a command that prints one without prompting, or YAP_TOKEN to the token itself, in the environment the session starts in.
 `)
@@ -235,8 +240,27 @@ timeout = 14400
 The hook runs in the background and starts a turn with "codex queue" when there is a wake. Codex stops it when the session ends.
 Codex runs new hooks only after you trust them: review them when Codex asks, or in its hooks view (/hooks). A project's own .codex/config.toml works too, but only in a project you trust.
 `, me, url, codexEnv)
+	case "agy":
+		agyEnv := ""
+		if cmd := s.cfg.WakeTokenCmd; cmd != "" {
+			agyEnv = " and YAP_TOKEN_CMD=" + shellQuote(cmd)
+		}
+		fmt.Fprintf(&b, `
+3. Set YAP_ME=%[1]s%[3]s in the environment Antigravity (agy) starts in, allow mcp(yap/*) in /permissions so a woken session can use Yap's tools without asking, and add to the project's .agents/hooks.json (or ~/.gemini/config/hooks.json), merging with what is there:
+{
+  "yap": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "YAP_ME=%[1]s node ~/.yap/yap-wake.mjs name --agy %[2]s"
+      }
+    ]
+  }
+}
+At the start of each session, the hook reminds the agent of its Yap name and asks it to start "node ~/.yap/yap-wake.mjs agy %[2]s" as a background daemon command (IsDaemon=true, outside the terminal sandbox if sandboxed). When there is a wake, the daemon wakes the idle conversation with "agentapi send-message" and keeps waiting until the session ends.
+`, me, url, agyEnv)
 	default:
-		return "", bad("client: say claude or codex")
+		return "", bad("client: say claude, codex or agy")
 	}
 	b.WriteString("\n4. Restart the session so that the hooks load. Without them, everything works except waking an idle session.")
 	return b.String(), nil

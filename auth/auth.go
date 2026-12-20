@@ -81,6 +81,13 @@ type Uncacheable interface {
 	Uncacheable()
 }
 
+// Tokenless marks a provider that uses no bearer token, such as one that
+// trusts connections on loopback. wake_setup then omits the token step when no
+// wake token command is configured.
+type Tokenless interface {
+	Tokenless()
+}
+
 // Bearer returns the bearer token of a request's Authorization header.
 func Bearer(r *http.Request) (string, bool) {
 	scheme, tok, ok := strings.Cut(r.Header.Get("Authorization"), " ")
