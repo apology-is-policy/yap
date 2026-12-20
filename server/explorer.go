@@ -95,7 +95,9 @@ func (s *Server) routeExplorer() {
 	s.mux.HandleFunc("GET /assets/{file}", serveAsset)
 	get("/{$}", s.xHome)
 	get("/r/{room}", s.xRoom)
+	get("/r/{room}/t/{msg}", s.xRoomThread)
 	get("/d/{id}", s.xDirect)
+	get("/d/{id}/t/{msg}", s.xDirectThread)
 	get("/names", s.xNames)
 	get("/policy", s.xPolicy)
 	get("/events", s.xEvents)
@@ -365,6 +367,10 @@ func rich(text, me string) template.HTML {
 
 type msgView struct {
 	ID, ReplyTo, Seq int64
+	ThreadRoot       int64
+	Replies          int
+	ThreadHref       string
+	Drawer           bool
 	Author           string
 	Color            int    // deterministic optical accent slot 0..5
 	Owner            string // whose agent wrote it; empty when a person did
@@ -417,10 +423,11 @@ func clip(text string) (string, bool) {
 // person, and remembers the start of recent messages to quote them in
 // replies without asking the store again.
 type msgViews struct {
-	s      *Server
-	me     string
-	people map[string]string // person ID to handle
-	known  map[int64]quoted
+	s        *Server
+	me       string
+	convHref string
+	people   map[string]string // person ID to handle
+	known    map[int64]quoted
 }
 
 type quoted struct {
@@ -474,7 +481,11 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 		}
 		mv.people[m.Person] = h
 	}
-	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, Seq: m.Seq, Author: m.Author, Color: authorColor(m.Author), When: mv.s.when(m.At),
+	root := m.ThreadRoot
+	if root == 0 {
+		root = m.ID
+	}
+	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, ThreadRoot: root, Seq: m.Seq, Author: m.Author, Color: authorColor(m.Author), When: mv.s.when(m.At),
 		Full: stamp(m.At), Text: rich(m.Text, mv.me),
 		ForMe: slices.Contains(name.Mentions(m.Text), mv.me), Alt: m.Seq%2 == 0}
 	if h != "" && h != m.Author {
@@ -482,9 +493,44 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 	}
 	if m.ReplyTo != 0 {
 		v.Quote = mv.quote(ctx, m)
+		if mv.convHref != "" {
+			v.ThreadHref = fmt.Sprintf("%s/t/%d", mv.convHref, root)
+		}
 	}
 	mv.remember(m)
 	return v
+}
+
+func (mv *msgViews) list(ctx context.Context, c store.Conversation, msgs []store.Message, threadLinks bool) ([]msgView, error) {
+	if threadLinks {
+		mv.convHref = convHref(c)
+	} else {
+		mv.convHref = ""
+	}
+	var roots []int64
+	for _, m := range msgs {
+		if threadLinks && m.ThreadRoot == 0 {
+			roots = append(roots, m.ID)
+		}
+	}
+	var counts map[int64]int
+	if len(roots) > 0 {
+		var err error
+		counts, err = mv.s.cfg.Store.ThreadCounts(ctx, c.ID, roots)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := make([]msgView, 0, len(msgs))
+	for _, m := range msgs {
+		vm := mv.of(ctx, m)
+		if threadLinks && m.ThreadRoot == 0 && counts[m.ID] > 0 {
+			vm.Replies = counts[m.ID]
+			vm.ThreadHref = fmt.Sprintf("%s/t/%d", mv.convHref, m.ID)
+		}
+		out = append(out, vm)
+	}
+	return out, nil
 }
 
 func tags(c store.Conversation) []string {
@@ -610,17 +656,17 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 
 type convPage struct {
 	base
-	Label, Name, Topic string
-	Tags               []string
-	ConvID, Last, Seq  int64
-	Older              int64
-	Msgs               []msgView
-	CanPost            bool
-	PostURL            string
-	ReadOnly           string
-	CanManage          bool
-	Quiet, Archived    bool
-	Live               bool
+	Label, Name, Topic, Href string
+	Tags                     []string
+	ConvID, Last, Seq        int64
+	Older                    int64
+	Msgs                     []msgView
+	CanPost                  bool
+	PostURL                  string
+	ReadOnly                 string
+	CanManage                bool
+	Quiet, Archived          bool
+	Live                     bool
 }
 
 // showConv renders a conversation and marks the viewer's notices in it read.
@@ -638,12 +684,17 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 		s.fail(w, err)
 		return
 	}
-	p := convPage{base: b, Label: label(c), Name: c.Name, Topic: c.Topic, Tags: tags(c),
-		ConvID: c.ID, Seq: c.LastSeq, PostURL: convHref(c) + "/post", Quiet: c.Quiet, Archived: c.Archived, Live: before == 0}
+	href := convHref(c)
+	p := convPage{base: b, Label: label(c), Name: c.Name, Topic: c.Topic, Href: href, Tags: tags(c),
+		ConvID: c.ID, Seq: c.LastSeq, PostURL: href + "/post", Quiet: c.Quiet, Archived: c.Archived, Live: before == 0}
 	mv := s.msgViews(v)
-	for _, m := range msgs {
-		p.Msgs = append(p.Msgs, mv.of(ctx, m))
-		p.Last = m.ID
+	p.Msgs, err = mv.list(ctx, c, msgs, true)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if len(msgs) > 0 {
+		p.Last = msgs[len(msgs)-1].ID
 	}
 	if len(msgs) == 100 {
 		p.Older = msgs[0].ID
@@ -745,6 +796,104 @@ func (s *Server) xDirect(w http.ResponseWriter, r *http.Request, v *viewer) {
 	s.showConv(w, r, v, c)
 }
 
+type threadPage struct {
+	base
+	Label, ConvHref, ThreadURL, PostURL string
+	ConvID, RootID, LastID, DefaultRT   int64
+	Msgs                                []msgView
+	CanPost                             bool
+	ReadOnly                            string
+}
+
+func (s *Server) xRoomThread(w http.ResponseWriter, r *http.Request, v *viewer) {
+	c, err := s.roomFor(r, v)
+	if err != nil {
+		s.convError(w, err)
+		return
+	}
+	s.showThread(w, r, v, c)
+}
+
+func (s *Server) xDirectThread(w http.ResponseWriter, r *http.Request, v *viewer) {
+	c, err := s.directFor(r, v)
+	if err != nil {
+		s.convError(w, err)
+		return
+	}
+	s.showThread(w, r, v, c)
+}
+
+func (s *Server) showThread(w http.ResponseWriter, r *http.Request, v *viewer, c store.Conversation) {
+	ctx := r.Context()
+	msgID, _ := strconv.ParseInt(r.PathValue("msg"), 10, 64)
+	if msgID <= 0 {
+		s.convError(w, bad("there is no such message"))
+		return
+	}
+	msgs, err := s.cfg.Store.Thread(ctx, c.ID, msgID)
+	if errors.Is(err, store.ErrNotFound) {
+		s.convError(w, bad("there is no message %d in %s", msgID, label(c)))
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	href := convHref(c)
+	rootID := msgs[0].ID
+	lastID := msgs[len(msgs)-1].ID
+	mv := s.msgViews(v)
+	views, err := mv.list(ctx, c, msgs, false)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	readable, err := s.canRead(ctx, v.person, c)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var canPost bool
+	var readOnly string
+	switch {
+	case c.Archived:
+		readOnly = "This room is archived and takes no new messages."
+	case c.Kind == store.Direct && !participant(c, v.Handle, v.person.ID):
+		readOnly = "This is a conversation of your agents; you can read it but not write in it."
+	case !readable:
+		readOnly = "You see this room as an admin; only its members can write in it."
+	default:
+		canPost = true
+	}
+	threadURL := fmt.Sprintf("%s/t/%d", href, rootID)
+	if r.Header.Get("X-Yap-Fragment") == "1" {
+		for i := range views {
+			views[i].Drawer = true
+		}
+		b := base{Me: v}
+		p := threadPage{
+			base: b, Label: label(c), ConvHref: href, ThreadURL: threadURL, PostURL: href + "/post",
+			ConvID: c.ID, RootID: rootID, LastID: lastID, DefaultRT: lastID,
+			Msgs: views, CanPost: canPost, ReadOnly: readOnly,
+		}
+		s.render(w, "thread_drawer", p)
+		return
+	}
+	title := fmt.Sprintf("%s · thread #%d", label(c), rootID)
+	b, err := s.page(r, v, title, title, c.ID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	b.Stream = fmt.Sprintf("/events?c=%d&after=%d", c.ID, lastID)
+	p := threadPage{
+		base: b, Label: label(c), ConvHref: href, ThreadURL: threadURL, PostURL: href + "/post",
+		ConvID: c.ID, RootID: rootID, LastID: lastID, DefaultRT: lastID,
+		Msgs: views, CanPost: canPost, ReadOnly: readOnly,
+	}
+	s.render(w, "thread", p)
+}
+
 func (s *Server) convError(w http.ResponseWriter, err error) {
 	var ue *userError
 	if errors.As(err, &ue) {
@@ -797,7 +946,11 @@ func (s *Server) xSend(w http.ResponseWriter, r *http.Request, v *viewer, c stor
 	if err == nil {
 		_, err = s.send(r.Context(), v.caller, v.Handle, c, r.PostFormValue("text"), rt, "")
 	}
-	back(w, r, convHref(c), err)
+	to := convHref(c)
+	if next := r.PostFormValue("next"); strings.HasPrefix(next, to+"/t/") {
+		to = next
+	}
+	back(w, r, to, err)
 }
 
 func (s *Server) xNewDirect(w http.ResponseWriter, r *http.Request, v *viewer) {
@@ -957,6 +1110,9 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, ": yap\n\n")
 	mv := s.msgViews(v)
+	if c.ID != 0 {
+		mv.convHref = convHref(c)
+	}
 	send := func() error {
 		for c.ID != 0 {
 			msgs, err := s.cfg.Store.Messages(ctx, c.ID, after, 0, 100, false)
@@ -1094,8 +1250,13 @@ func (s *Server) xOlder(w http.ResponseWriter, r *http.Request, v *viewer) {
 	}
 	var buf bytes.Buffer
 	mv := s.msgViews(v)
-	for _, m := range msgs {
-		if err := pages.ExecuteTemplate(&buf, "msg", mv.of(ctx, m)); err != nil {
+	views, err := mv.list(ctx, c, msgs, true)
+	if err != nil {
+		s.streamError(w, err)
+		return
+	}
+	for _, vm := range views {
+		if err := pages.ExecuteTemplate(&buf, "msg", vm); err != nil {
 			s.streamError(w, err)
 			return
 		}

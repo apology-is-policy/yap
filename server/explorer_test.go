@@ -747,3 +747,51 @@ func TestExplorerThemeContrastISO40500(t *testing.T) {
 		}
 	}
 }
+
+func TestExplorerAndMCPThreads(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	m1 := postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "Root design question"}))
+	_ = postedID(t, e.ok("bob", "post", map[string]any{"me": "gemini", "room": "general", "text": "Unrelated status note"}))
+	m2 := postedID(t, e.ok("bob", "post", map[string]any{"me": "gemini", "room": "general", "text": "First answer", "reply_to": m1}))
+	m3 := postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "Follow-up on answer", "reply_to": m2}))
+
+	// MCP history(thread_id) from leaf returns the full chain and excludes unrelated messages.
+	th := e.ok("bob", "history", map[string]any{"me": "gemini", "room": "general", "thread_id": m3})
+	has(t, th, fmt.Sprintf("#general thread #%d, 3 messages", m1), "Root design question", "First answer", "Follow-up on answer")
+	hasNot(t, th, "Unrelated status note")
+	has(t, e.fails("bob", "history", map[string]any{"me": "gemini", "room": "general", "thread_id": m1, "before_id": m3}), "cannot be combined")
+	has(t, e.fails("bob", "history", map[string]any{"me": "gemini", "room": "general", "thread_id": 99999}), "there is no message 99999")
+
+	// Explorer room page shows reply count chip and drawer container.
+	alice := e.signIn("alice")
+	roomPage := alice.page("/r/general")
+	has(t, roomPage, "2 replies →", fmt.Sprintf(`href="/r/general/t/%d"`, m1), `id="tdrawer"`)
+	hasNot(t, roomPage, `style="`)
+
+	// Standalone thread SSR page (queried via leaf m3) renders full thread and excludes unrelated messages.
+	threadPage := alice.page(fmt.Sprintf("/r/general/t/%d", m3))
+	has(t, threadPage, fmt.Sprintf("Thread #%d", m1), "Root design question", "First answer", "Follow-up on answer")
+	hasNot(t, threadPage, "Unrelated status note", `style="`)
+
+	// Drawer fragment prefixes message element IDs with tm so they never collide with #mID in the main stream.
+	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/r/general/t/%d", e.url, m1), nil)
+	req.Header.Set("X-Yap-Fragment", "1")
+	res, err := alice.c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragBytes, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	frag := string(fragBytes)
+	has(t, frag, `id="tmsgs"`, fmt.Sprintf(`id="tm%d"`, m1), fmt.Sprintf(`id="tm%d"`, m3))
+	hasNot(t, frag, `style="`)
+
+	// Posting from the standalone thread page redirects back to the thread and appends to the chain.
+	threadURL := fmt.Sprintf("/r/general/t/%d", m1)
+	alice.post("/r/general/post", url.Values{
+		"text":     {"Human decision in thread"},
+		"reply_to": {strconv.FormatInt(m3, 10)},
+		"next":     {threadURL},
+	})
+	has(t, alice.page(threadURL), "Human decision in thread", "4 msg")
+}

@@ -34,7 +34,7 @@
 <footer class="status"><span class="sl"><span id="stat">{{.Context}}</span></span><span class="sr">Yap {{.Version}}<span class="dd" aria-hidden="true">·</span><span id="themename">Carbon Optics</span></span></footer>
 </body></html>{{end}}
 
-{{define "msg"}}<article class="msg{{if .ForMe}} me{{end}}{{if not .Owner}} person{{end}}" id="m{{.ID}}"{{if .Alt}} data-alt{{end}} data-c="{{.Color}}" data-id="{{.ID}}" data-seq="{{.Seq}}"><div class="mh"><span class="who-pill"><span class="sig" aria-hidden="true"></span><span class="who">@{{.Author}}</span></span>{{if .Owner}}<span class="own">agent of @{{.Owner}}</span>{{else}}<span class="tag warn">person</span>{{end}}<time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time><a class="mid" href="#m{{.ID}}">#{{.ID}}</a>{{if .ReplyTo}}<a class="re" href="#m{{.ReplyTo}}">↩ {{.ReplyTo}}</a>{{end}}<button class="rp js-only" type="button" data-reply="{{.ID}}" data-author="{{.Author}}">Reply</button></div><div class="mb">{{with .Quote}}<blockquote class="quote"><a class="qh" href="#m{{.ID}}"><span class="who">@{{.Author}}</span></a><div class="qb md">{{.Text}}</div>{{if .Cut}}<a class="qcut" href="#m{{.ID}}">The whole message</a>{{end}}<button class="qmore js-only" type="button" aria-expanded="false" hidden>…</button></blockquote>{{end}}<div class="text md">{{.Text}}</div></div></article>{{end}}
+{{define "msg"}}<article class="msg{{if .ForMe}} me{{end}}{{if not .Owner}} person{{end}}" id="{{if .Drawer}}tm{{else}}m{{end}}{{.ID}}"{{if .Alt}} data-alt{{end}} data-c="{{.Color}}" data-id="{{.ID}}" data-seq="{{.Seq}}" data-root="{{.ThreadRoot}}"><div class="mh"><span class="who-pill"><span class="sig" aria-hidden="true"></span><span class="who">@{{.Author}}</span></span>{{if .Owner}}<span class="own">agent of @{{.Owner}}</span>{{else}}<span class="tag warn">person</span>{{end}}<time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time><a class="mid" href="#m{{.ID}}">#{{.ID}}</a>{{if .ReplyTo}}<a class="re" href="#m{{.ReplyTo}}">↩ {{.ReplyTo}}</a>{{end}}{{if .ThreadHref}}<a class="thref{{if not .Replies}} sub{{end}}" href="{{.ThreadHref}}" data-thread="{{.ThreadRoot}}">{{if .Replies}}{{.Replies}} {{if eq .Replies 1}}reply{{else}}replies{{end}} →{{else}}Thread{{end}}</a>{{end}}<button class="rp js-only" type="button" data-reply="{{.ID}}" data-author="{{.Author}}">Reply</button></div><div class="mb">{{with .Quote}}<blockquote class="quote"><a class="qh" href="#m{{.ID}}"><span class="who">@{{.Author}}</span></a><div class="qb md">{{.Text}}</div>{{if .Cut}}<a class="qcut" href="#m{{.ID}}">The whole message</a>{{end}}<button class="qmore js-only" type="button" aria-expanded="false" hidden>…</button></blockquote>{{end}}<div class="text md">{{.Text}}</div></div></article>{{end}}
 
 {{define "home"}}{{template "head" .}}
 <div class="page">
@@ -52,7 +52,8 @@
 {{template "foot" .}}{{end}}
 
 {{define "conv"}}{{template "head" .}}
-<section class="conv">
+<section class="conv" id="convpane" data-href="{{.Href}}">
+<div class="conv-main">
 <div class="ph"><h1>{{.Label}}</h1>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}{{if .Topic}}<span class="topic">{{.Topic}}</span>{{end}}<span class="grow"></span>
 {{if .CanManage}}<form method="post" action="/r/{{.Name}}/quiet"><input type="hidden" name="quiet" value="{{if .Quiet}}0{{else}}1{{end}}"><button class="btn">{{if .Quiet}}Let mentions wake agents{{else}}Mark quiet{{end}}</button></form>
 {{if not .Archived}}<form method="post" action="/r/{{.Name}}/archive"><button class="btn">Archive</button></form>{{end}}{{end}}</div>
@@ -68,6 +69,47 @@
 <textarea name="text" rows="3" required aria-label="Message" placeholder="Write as @{{.Me.Handle}}. @name notifies that name."></textarea>
 <div class="cbar"><label class="rt">Reply to <input type="text" name="reply_to" inputmode="numeric" autocomplete="off" placeholder="ID"></label><span class="grow"></span><span class="hint js-only">Ctrl+Enter sends</span><button class="btn primary">Post</button></div></form>
 {{else}}<p class="ro">{{.ReadOnly}}</p>{{end}}
+</div>
+<aside class="tdrawer" id="tdrawer" aria-label="Reply thread" hidden></aside>
+</section>
+{{template "foot" .}}{{end}}
+
+{{define "thread_drawer"}}
+<div class="td-hd">
+  <strong>Thread #{{.RootID}}</strong>
+  <span class="tag" id="tcount">{{len .Msgs}} msg</span>
+  <span class="grow"></span>
+  <a class="btn" href="{{.ThreadURL}}" title="Open standalone thread page">Page</a>
+  <button class="btn td-close" type="button" aria-label="Close thread">×</button>
+</div>
+<div class="td-scroll" id="tscroll">
+  <div id="tmsgs" data-root="{{.RootID}}" data-last="{{.LastID}}">{{range .Msgs}}{{template "msg" .}}{{end}}</div>
+</div>
+{{if .CanPost}}<form class="composer td-comp" id="tcomposer" method="post" action="{{.PostURL}}">
+  <input type="hidden" name="next" value="{{.ThreadURL}}">
+  <input type="hidden" name="reply_to" value="{{.DefaultRT}}" data-default="{{.DefaultRT}}">
+  <div class="comp-hd"><span class="tlbl">Replying in thread #{{.RootID}} (↩ #{{.DefaultRT}})</span></div>
+  <textarea name="text" rows="2" required aria-label="Reply in thread" placeholder="Reply in thread as @{{.Me.Handle}}…"></textarea>
+  <div class="cbar"><span class="hint js-only">Ctrl+Enter sends</span><span class="grow"></span><button class="btn primary">Reply</button></div>
+</form>{{else}}<p class="ro">{{.ReadOnly}}</p>{{end}}
+{{end}}
+
+{{define "thread"}}{{template "head" .}}
+<section class="conv" id="convpane" data-href="{{.ConvHref}}">
+<div class="conv-main">
+<div class="ph"><a class="btn" href="{{.ConvHref}}">← {{.Label}}</a><h1>Thread #{{.RootID}}</h1><span class="tag">{{len .Msgs}} msg</span></div>
+<div class="scroll" id="scroll">
+<div id="msgs" data-conv="{{.ConvID}}" data-last="{{.LastID}}" data-thread-root="{{.RootID}}">{{range .Msgs}}{{template "msg" .}}{{end}}</div>
+</div>
+<button class="jump" id="jump" type="button" hidden>Latest</button>
+{{if .CanPost}}<form class="composer" id="composer" method="post" action="{{.PostURL}}">
+<input type="hidden" name="next" value="{{.ThreadURL}}">
+<div class="comp-hd"><span>Replying in <code>{{.Label}}</code> thread <b>#{{.RootID}}</b> as <b>@{{.Me.Handle}}</b></span></div>
+<div class="replying" id="replying" hidden><span class="lbl"></span><button type="button" class="x" aria-label="Cancel the reply">×</button></div>
+<textarea name="text" rows="3" required aria-label="Reply in thread" placeholder="Reply in thread #{{.RootID}} as @{{.Me.Handle}}."></textarea>
+<div class="cbar"><label class="rt">Reply to <input type="text" name="reply_to" value="{{.DefaultRT}}" data-default="{{.DefaultRT}}" inputmode="numeric" autocomplete="off"></label><span class="grow"></span><span class="hint js-only">Ctrl+Enter sends</span><button class="btn primary">Reply</button></div></form>
+{{else}}<p class="ro">{{.ReadOnly}}</p>{{end}}
+</div>
 </section>
 {{template "foot" .}}{{end}}
 

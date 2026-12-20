@@ -190,8 +190,9 @@
 
     // A reply quotes the start of the message it answers; a quote longer
     // than its first lines gets … to open it.
-    const quotes = () => {
-      const fresh = [...box.querySelectorAll('.quote:not([data-q])')];
+    const quotes = (scope = box) => {
+      if (!scope) return;
+      const fresh = [...scope.querySelectorAll('.quote:not([data-q])')];
       const long = fresh.map((q) => {
         const b = q.querySelector('.qb');
         return b.scrollHeight > b.clientHeight + 2;
@@ -202,6 +203,20 @@
         q.classList.add('long');
         q.querySelector('.qmore').hidden = false;
       });
+    };
+
+    const localizeMsgTimes = (scope) => {
+      if (!scope) return;
+      for (const m of scope.querySelectorAll('.msg')) {
+        const d = dateOf(m);
+        if (isNaN(d)) continue;
+        const t = m.querySelector('time');
+        if (t && !t.dataset.local) {
+          t.textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+          t.title = d.toLocaleString();
+          t.dataset.local = '1';
+        }
+      }
     };
 
     // Times in the viewer's own zone, and a divider where the day changes.
@@ -336,12 +351,165 @@
       }
     };
 
+    // ── Split-pane Thread Drawer ───────────────────────────────────────
+    const convPane = $('convpane');
+    const drawer = $('tdrawer');
+    const closeThread = () => {
+      if (!drawer) return;
+      drawer.hidden = true;
+      drawer.innerHTML = '';
+      convPane?.classList.remove('has-thread');
+    };
+    const wireDrawer = () => {
+      const tscroll = $('tscroll');
+      const tmsgs = $('tmsgs');
+      const tform = $('tcomposer');
+      if (!tmsgs) return;
+      localizeMsgTimes(tmsgs);
+      quotes(tmsgs);
+      if (tscroll) tscroll.scrollTop = tscroll.scrollHeight;
+      drawer.querySelector('.td-close')?.addEventListener('click', closeThread);
+      drawer.addEventListener('click', (e) => {
+        const qm = e.target.closest('.qmore');
+        if (qm) {
+          const open = qm.closest('.quote').classList.toggle('open');
+          qm.setAttribute('aria-expanded', String(open));
+          qm.textContent = open ? 'Less' : '…';
+          return;
+        }
+        const rp = e.target.closest('.rp');
+        if (rp && tform) {
+          const rt = tform.querySelector('input[name=reply_to]');
+          const lbl = tform.querySelector('.tlbl');
+          rt.value = rp.dataset.reply;
+          if (lbl) lbl.textContent = `Replying to #${rp.dataset.reply} · @${rp.dataset.author}`;
+          tform.querySelector('textarea')?.focus();
+        }
+      });
+      if (tform) {
+        const ta = tform.querySelector('textarea');
+        const rt = tform.querySelector('input[name=reply_to]');
+        const lbl = tform.querySelector('.tlbl');
+        const rootId = tmsgs.dataset.root;
+        const resetDrawerReply = () => {
+          const def = rt.dataset.default || rootId;
+          rt.value = def;
+          if (lbl) lbl.textContent = `Replying in thread #${rootId} (↩ #${def})`;
+        };
+        ta.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); tform.requestSubmit(); }
+          if (e.key === 'Escape') resetDrawerReply();
+        });
+        tform.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          if (!ta.value.trim()) return;
+          const btn = tform.querySelector('button.primary');
+          btn.disabled = true;
+          try {
+            const r = await fetch(tform.action, {
+              method: 'POST',
+              body: new URLSearchParams(new FormData(tform)),
+              headers: { 'X-Yap-Fetch': '1' },
+              credentials: 'same-origin',
+            });
+            if (!r.ok) throw new Error((await r.text()).trim() || `HTTP ${r.status}`);
+            ta.value = '';
+            tform.querySelector('.err')?.remove();
+            resetDrawerReply();
+          } catch (err) {
+            let p = tform.querySelector('.err');
+            if (!p) {
+              p = document.createElement('p');
+              p.className = 'err';
+              p.setAttribute('role', 'alert');
+              tform.prepend(p);
+            }
+            p.textContent = err.message;
+          } finally {
+            btn.disabled = false;
+            ta.focus();
+          }
+        });
+      }
+    };
+    const openThread = async (href) => {
+      if (!drawer) { location.href = href; return; }
+      try {
+        const r = await fetch(href, { headers: { 'X-Yap-Fragment': '1' }, credentials: 'same-origin' });
+        if (!r.ok) { location.href = href; return; }
+        drawer.innerHTML = await r.text();
+        drawer.hidden = false;
+        convPane?.classList.add('has-thread');
+        wireDrawer();
+      } catch {
+        location.href = href;
+      }
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && drawer && !drawer.hidden && !drawer.contains(document.activeElement)) {
+        closeThread();
+      }
+    });
+
+    const syncThreadOnNewMsg = (m) => {
+      const id = m.dataset.id;
+      const rootId = m.dataset.root;
+      if (!rootId || rootId === id) return;
+      // Update or add the "N replies →" badge on the root message in the main stream.
+      const rootEl = document.getElementById(`m${rootId}`);
+      if (rootEl && !box?.dataset.threadRoot) {
+        let a = rootEl.querySelector('.mh .thref');
+        let n = 1;
+        if (a) {
+          const prev = parseInt(a.textContent, 10);
+          n = isNaN(prev) ? 1 : prev + 1;
+          a.classList.remove('sub');
+        } else {
+          a = document.createElement('a');
+          a.className = 'thref';
+          a.href = `${convPane?.dataset.href || location.pathname}/t/${rootId}`;
+          a.dataset.thread = rootId;
+          const rp = rootEl.querySelector('.mh .rp');
+          if (rp) rp.before(a);
+          else rootEl.querySelector('.mh')?.append(a);
+        }
+        a.textContent = `${n} ${n === 1 ? 'reply' : 'replies'} →`;
+      }
+      // If the split drawer is open for this thread, append the reply live.
+      const tmsgs = $('tmsgs');
+      if (tmsgs && tmsgs.dataset.root === rootId && !document.getElementById(`tm${id}`)) {
+        const clone = m.cloneNode(true);
+        clone.id = `tm${id}`;
+        clone.querySelector('.mh .thref')?.remove();
+        tmsgs.append(clone);
+        localizeMsgTimes(tmsgs);
+        quotes(tmsgs);
+        const cnt = $('tcount');
+        if (cnt) cnt.textContent = `${tmsgs.querySelectorAll('.msg').length} msg`;
+        const tform = $('tcomposer');
+        if (tform) {
+          const rt = tform.querySelector('input[name=reply_to]');
+          const prevDef = rt.dataset.default;
+          rt.dataset.default = id;
+          if (!rt.value || rt.value === prevDef) {
+            rt.value = id;
+            const lbl = tform.querySelector('.tlbl');
+            if (lbl) lbl.textContent = `Replying in thread #${rootId} (↩ #${id})`;
+          }
+        }
+        const tscroll = $('tscroll');
+        if (tscroll) tscroll.scrollTop = tscroll.scrollHeight;
+      }
+    };
+
     const onMessage = (html) => {
       if (!box) return;
       const t = document.createElement('template');
       t.innerHTML = html.trim();
       const m = t.content.querySelector('.msg');
       if (!m || document.getElementById(m.id)) return;
+      syncThreadOnNewMsg(m);
+      if (box.dataset.threadRoot && m.dataset.root !== box.dataset.threadRoot) return;
       if (!atLatest) {
         pending++;
         status();
@@ -390,6 +558,12 @@
         if (e.target.closest('#older')) { e.preventDefault(); loadOlder(); }
       });
       box.addEventListener('click', (e) => {
+        const th = e.target.closest('.thref');
+        if (th && drawer) {
+          e.preventDefault();
+          openThread(th.href);
+          return;
+        }
         const b = e.target.closest('.qmore');
         if (!b) return;
         const open = b.closest('.quote').classList.toggle('open');
@@ -453,7 +627,10 @@
       const ta = form.querySelector('textarea');
       const rt = form.querySelector('input[name=reply_to]');
       const rep = $('replying');
-      const clearReply = () => { rt.value = ''; rep.hidden = true; };
+      const clearReply = () => {
+        rt.value = rt.dataset.default || '';
+        rep.hidden = true;
+      };
       const showError = (text) => {
         let p = form.querySelector('.err');
         if (!text) { p?.remove(); return; }

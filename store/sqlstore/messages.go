@@ -11,12 +11,12 @@ import (
 	"github.com/apology-is-policy/yap/store"
 )
 
-const msgCols = "m.id, m.conv, m.seq, m.author, m.person, m.body, m.reply_to, m.posted"
+const msgCols = "m.id, m.conv, m.seq, m.author, m.person, m.body, m.reply_to, m.thread_root, m.posted"
 
 func scanMsg(sc interface{ Scan(...any) error }, extra ...any) (store.Message, error) {
 	var m store.Message
 	var posted int64
-	dest := append([]any{&m.ID, &m.Conv, &m.Seq, &m.Author, &m.Person, &m.Text, &m.ReplyTo, &posted}, extra...)
+	dest := append([]any{&m.ID, &m.Conv, &m.Seq, &m.Author, &m.Person, &m.Text, &m.ReplyTo, &m.ThreadRoot, &posted}, extra...)
 	err := sc.Scan(dest...)
 	m.At = fromMS(posted)
 	return m, err
@@ -77,18 +77,33 @@ func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended,
 			out = store.Appended{Message: dup, Duplicate: true}
 			return errDuplicate
 		}
+		var threadRoot int64
+		if m.ReplyTo != 0 {
+			var parentRoot int64
+			err := t.row(ctx, "SELECT thread_root FROM messages WHERE id = ? AND conv = ?", m.ReplyTo, m.Conv).Scan(&parentRoot)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil {
+				if parentRoot != 0 {
+					threadRoot = parentRoot
+				} else {
+					threadRoot = m.ReplyTo
+				}
+			}
+		}
 		id, err := t.nextID(ctx, "msg")
 		if err != nil {
 			return err
 		}
 		at := ms(m.At)
-		if _, err := t.exec(ctx, `INSERT INTO messages (id, conv, seq, author, person, body, reply_to, idem, posted)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, m.Conv, seq, m.Author, m.Person, m.Text, m.ReplyTo, m.IdemKey, at); err != nil {
+		if _, err := t.exec(ctx, `INSERT INTO messages (id, conv, seq, author, person, body, reply_to, thread_root, idem, posted)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, m.Conv, seq, m.Author, m.Person, m.Text, m.ReplyTo, threadRoot, m.IdemKey, at); err != nil {
 			return err
 		}
 		out.Message = store.Message{ID: id, Conv: m.Conv, Seq: seq, Author: m.Author, Person: m.Person,
-			Text: m.Text, ReplyTo: m.ReplyTo, At: fromMS(at)}
+			Text: m.Text, ReplyTo: m.ReplyTo, ThreadRoot: threadRoot, At: fromMS(at)}
 		for _, nt := range targets {
 			res := store.NoticeResult{Name: nt.Name, Kind: nt.Kind, Wake: store.WakeNone, Why: nt.Why}
 			if nt.Wake {
@@ -210,6 +225,58 @@ func (s *Store) Messages(ctx context.Context, conv, afterID, beforeID int64, lim
 		slices.Reverse(out)
 	}
 	return out, err
+}
+
+// Thread implements store.Store.
+func (s *Store) Thread(ctx context.Context, conv, msgID int64) ([]store.Message, error) {
+	m, err := scanMsg(s.row(ctx, "SELECT "+msgCols+" FROM messages m WHERE m.id = ? AND m.conv = ?", msgID, conv))
+	if err != nil {
+		return nil, notFound(err)
+	}
+	root := m.ID
+	if m.ThreadRoot != 0 {
+		root = m.ThreadRoot
+	}
+	return s.msgs(ctx, s, "SELECT "+msgCols+` FROM messages m
+		WHERE m.conv = ? AND (m.id = ? OR m.thread_root = ?) ORDER BY m.seq ASC`, conv, root, root)
+}
+
+// ThreadCounts implements store.Store.
+func (s *Store) ThreadCounts(ctx context.Context, conv int64, roots []int64) (map[int64]int, error) {
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	counts := map[int64]int{}
+	for rest := roots; len(rest) > 0; {
+		chunk := rest[:min(len(rest), 200)]
+		rest = rest[len(chunk):]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, conv)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.query(ctx, "SELECT thread_root, count(*) FROM messages WHERE conv = ? AND thread_root IN ("+
+			placeholders(len(chunk))+") GROUP BY thread_root", args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var root int64
+			var n int
+			if err := rows.Scan(&root, &n); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			counts[root] = n
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return counts, nil
 }
 
 // PendingNotices implements store.Store.

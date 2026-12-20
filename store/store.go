@@ -89,14 +89,15 @@ type Message struct {
 	// ID is unique, and within a conversation increases with Seq. IDs of
 	// different conversations need not be in any order, so a store may
 	// assign them itself.
-	ID      int64
-	Conv    int64
-	Seq     int64 // 1, 2, 3... within the conversation, in commit order
-	Author  string
-	Person  string // the author's person ID
-	Text    string
-	ReplyTo int64 // message ID, or 0
-	At      time.Time
+	ID         int64
+	Conv       int64
+	Seq        int64 // 1, 2, 3... within the conversation, in commit order
+	Author     string
+	Person     string // the author's person ID
+	Text       string
+	ReplyTo    int64 // message ID, or 0
+	ThreadRoot int64 // root message ID of its reply thread in Conv, or 0 when top-level
+	At         time.Time
 }
 
 // File is an offer of a file from one agent to another. Yap relays the
@@ -326,6 +327,13 @@ type Store interface {
 	// (beforeID 0: no upper bound): the newest limit of them when newest is
 	// set, else the oldest; either way in increasing order.
 	Messages(ctx context.Context, conv, afterID, beforeID int64, limit int, newest bool) ([]Message, error)
+	// Thread returns the root message and all replies in the thread containing
+	// msgID within conv, in increasing sequence order, or ErrNotFound if msgID
+	// is not in conv.
+	Thread(ctx context.Context, conv, msgID int64) ([]Message, error)
+	// ThreadCounts returns how many replies belong to each root message ID in
+	// roots within conv.
+	ThreadCounts(ctx context.Context, conv int64, roots []int64) (map[int64]int, error)
 
 	// PendingNotices returns a name's unacknowledged notices, oldest first.
 	PendingNotices(ctx context.Context, name string, limit int) ([]NoticeMessage, error)

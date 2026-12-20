@@ -123,10 +123,34 @@ func TestSQLiteReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateRoom(t.Context(), store.Conversation{Name: "kept"}); err != nil {
+	r, err := s.CreateRoom(t.Context(), store.Conversation{Name: "kept"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := s.Append(t.Context(), store.NewMessage{Conv: r.ID, Author: "alice", Person: "p1", Text: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := s.Append(t.Context(), store.NewMessage{Conv: r.ID, Author: "bob", Person: "p2", Text: "reply1", ReplyTo: m1.Message.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Append(t.Context(), store.NewMessage{Conv: r.ID, Author: "alice", Person: "p1", Text: "reply2", ReplyTo: m2.Message.ID})
+	if err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
+
+	// Simulate a pre-v0.4 database whose reply rows still have thread_root = 0.
+	rawDB, err := sqlstore.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(t.Context(), "UPDATE messages SET thread_root = 0; DELETE FROM meta WHERE k = 'thread_backfill'"); err != nil {
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
 	s, err = sqlstore.Open(t.Context(), "sqlite:"+path, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +158,10 @@ func TestSQLiteReopen(t *testing.T) {
 	defer s.Close()
 	if _, err := s.RoomByName(t.Context(), "kept"); err != nil {
 		t.Fatalf("after reopening: %v", err)
+	}
+	th, err := s.Thread(t.Context(), r.ID, m1.Message.ID)
+	if err != nil || len(th) != 3 {
+		t.Fatalf("backfilled Thread = %+v, %v", th, err)
 	}
 }
 

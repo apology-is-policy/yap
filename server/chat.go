@@ -691,7 +691,7 @@ func (s *Server) direct(ctx context.Context, c *caller, me string, to []string, 
 	return conv, err
 }
 
-func (s *Server) history(ctx context.Context, c *caller, me, room string, with []string, before, after int64, limit int) (string, error) {
+func (s *Server) history(ctx context.Context, c *caller, me, room string, with []string, before, after, threadID int64, limit int) (string, error) {
 	var conv store.Conversation
 	var err error
 	switch {
@@ -706,6 +706,26 @@ func (s *Server) history(ctx context.Context, c *caller, me, room string, with [
 	}
 	if err != nil {
 		return "", err
+	}
+	if threadID != 0 {
+		if before != 0 || after != 0 {
+			return "", bad("thread_id cannot be combined with before_id or after_id")
+		}
+		msgs, err := s.cfg.Store.Thread(ctx, conv.ID, threadID)
+		if errors.Is(err, store.ErrNotFound) {
+			return "", bad("thread_id: there is no message %d in %s", threadID, label(conv))
+		}
+		if err != nil {
+			return "", err
+		}
+		rootID := msgs[0].ID
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s thread #%d, %s, oldest first:\n", label(conv), rootID, count(len(msgs), "message", "messages"))
+		for _, m := range msgs {
+			b.WriteString(s.line(label(conv), m))
+			b.WriteString("\n")
+		}
+		return strings.TrimRight(b.String(), "\n"), nil
 	}
 	if limit <= 0 {
 		limit = 30

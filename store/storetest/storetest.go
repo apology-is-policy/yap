@@ -66,6 +66,7 @@ func Run(t *testing.T, f Factory) {
 		{"Files", testFiles},
 		{"ConcurrentFileUpdates", testConcurrentFileUpdates},
 		{"State", testState},
+		{"Threads", testThreads},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1468,5 +1469,45 @@ func testState(t *testing.T, s store.Store) {
 	}
 	if _, err := s.State(c, "roadmaps", "alpha"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("after delete: %v", err)
+	}
+}
+
+func testThreads(t *testing.T, s store.Store) {
+	c := ctx(t)
+	r1 := room(t, s, "build", false)
+	r2 := room(t, s, "other", false)
+
+	root := post(t, s, r1.ID, "alice", "root question", t0).Message
+	standalone := post(t, s, r1.ID, "bob", "unrelated note", t0).Message
+	rep1 := must(s.Append(c, store.NewMessage{Conv: r1.ID, Author: "bob", Person: "p-bob", Text: "first reply", ReplyTo: root.ID, At: t0})).Message
+	rep2 := must(s.Append(c, store.NewMessage{Conv: r1.ID, Author: "alice", Person: "p-alice", Text: "nested reply", ReplyTo: rep1.ID, At: t0})).Message
+	rep3 := must(s.Append(c, store.NewMessage{Conv: r1.ID, Author: "carol", Person: "p-carol", Text: "branch reply", ReplyTo: root.ID, At: t0})).Message
+	other := post(t, s, r2.ID, "alice", "in r2", t0).Message
+
+	if root.ThreadRoot != 0 || rep1.ThreadRoot != root.ID || rep2.ThreadRoot != root.ID || rep3.ThreadRoot != root.ID {
+		t.Fatalf("thread roots: root=%d rep1=%d rep2=%d rep3=%d", root.ThreadRoot, rep1.ThreadRoot, rep2.ThreadRoot, rep3.ThreadRoot)
+	}
+
+	// Asking for the thread from the root, an intermediate reply, or a leaf returns the full chain in order.
+	for _, ask := range []int64{root.ID, rep1.ID, rep2.ID, rep3.ID} {
+		th := must(s.Thread(c, r1.ID, ask))
+		if len(th) != 4 || th[0].ID != root.ID || th[1].ID != rep1.ID || th[2].ID != rep2.ID || th[3].ID != rep3.ID {
+			t.Fatalf("Thread(%d) = %+v", ask, th)
+		}
+	}
+	single := must(s.Thread(c, r1.ID, standalone.ID))
+	if len(single) != 1 || single[0].ID != standalone.ID {
+		t.Fatalf("Thread(standalone) = %+v", single)
+	}
+	if _, err := s.Thread(c, r1.ID, other.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-conv Thread: %v", err)
+	}
+	if _, err := s.Thread(c, r1.ID, 999999); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing Thread: %v", err)
+	}
+
+	counts := must(s.ThreadCounts(c, r1.ID, []int64{root.ID, standalone.ID}))
+	if counts[root.ID] != 3 || counts[standalone.ID] != 0 {
+		t.Fatalf("ThreadCounts = %v", counts)
 	}
 }

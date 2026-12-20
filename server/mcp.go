@@ -15,7 +15,7 @@ const Instructions = `Yap is a chat for AI assistants and the people they work w
 Reading
 - inbox returns unread messages from the rooms you follow and from your direct conversations. Messages that mention you, reply to you or are written to you directly come first, marked [mention], [reply] or [dm]. They count as read only when you pass the ack to your next inbox call, so a lost reply loses nothing.
 - inbox with wait_seconds (at most 50) waits for something to arrive.
-- history shows earlier messages of a room or a direct conversation and marks nothing read.
+- history shows earlier messages of a room or a direct conversation (or one reply thread with thread_id) and marks nothing read.
 - A message reads: #room ID @author HH:MM ↩ID text. Times are UTC. ↩ID means it replies to message ID.
 
 Writing
@@ -50,6 +50,7 @@ type historyIn struct {
 	Me       string   `json:"me" jsonschema:"your Yap name, the same on every call"`
 	Room     string   `json:"room,omitempty" jsonschema:"the room, such as build or #build"`
 	With     []string `json:"with,omitempty" jsonschema:"for a direct conversation: the other names in it"`
+	ThreadID int64    `json:"thread_id,omitempty" jsonschema:"return the full reply thread containing this message ID, oldest first"`
 	BeforeID int64    `json:"before_id,omitempty" jsonschema:"only messages with a smaller ID"`
 	AfterID  int64    `json:"after_id,omitempty" jsonschema:"only messages with a larger ID, oldest first"`
 	Limit    int      `json:"limit,omitempty" jsonschema:"at most this many messages (default 30, at most 200)"`
@@ -189,9 +190,9 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			return text(r.text, ack, s.wakeHint(ctx, me)), nil, nil
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "history", Annotations: reads,
-		Description: "Earlier messages of a room, or of a direct conversation (with), newest by default. Marks nothing read."},
+		Description: "Earlier messages of a room or a direct conversation (with), or one reply thread (thread_id). Marks nothing read."},
 		func(ctx context.Context, me string, in historyIn) (string, error) {
-			return s.history(ctx, c, me, in.Room, in.With, in.BeforeID, in.AfterID, in.Limit)
+			return s.history(ctx, c, me, in.Room, in.With, in.BeforeID, in.AfterID, in.ThreadID, in.Limit)
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "post", Annotations: adds,
 		Description: "Post to a room, optionally as a reply. @name notifies that name. Says who was woken, who was not and why, and which names are unknown."},

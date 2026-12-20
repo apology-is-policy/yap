@@ -158,6 +158,8 @@ var schema = []string{
   updated {{INT}} NOT NULL,
   PRIMARY KEY (ns, k)
 )`,
+	`ALTER TABLE messages ADD COLUMN thread_root {{INT}} NOT NULL DEFAULT 0`,
+	`CREATE INDEX messages_thread ON messages (conv, thread_root, seq)`,
 }
 
 func (s *Store) types(stmt string) string {
@@ -212,7 +214,67 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("schema progress %d: %w", i+1, err)
 		}
 	}
-	return nil
+	return s.backfillThreads(ctx)
+}
+
+// backfillThreads populates thread_root for reply rows written before schema
+// statement 28, once per database under the schema lock.
+func (s *Store) backfillThreads(ctx context.Context) error {
+	var done string
+	err := s.row(ctx, "SELECT v FROM meta WHERE k = 'thread_backfill'").Scan(&done)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("thread backfill check: %w", err)
+	}
+	rows, err := s.query(ctx, "SELECT id, conv, reply_to, thread_root FROM messages ORDER BY id ASC")
+	if err != nil {
+		return fmt.Errorf("thread backfill read: %w", err)
+	}
+	type item struct{ id, root int64 }
+	convOf := map[int64]int64{}
+	rootOf := map[int64]int64{}
+	var updates []item
+	for rows.Next() {
+		var id, conv, replyTo, curRoot int64
+		if err := rows.Scan(&id, &conv, &replyTo, &curRoot); err != nil {
+			rows.Close()
+			return err
+		}
+		convOf[id] = conv
+		root := curRoot
+		if root == 0 && replyTo != 0 && convOf[replyTo] == conv {
+			if r := rootOf[replyTo]; r != 0 {
+				root = r
+			} else {
+				root = replyTo
+			}
+			updates = append(updates, item{id: id, root: root})
+		}
+		rootOf[id] = root
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return s.tx(ctx, func(t *txn) error {
+		var v string
+		if err := t.row(ctx, "SELECT v FROM meta WHERE k = 'thread_backfill'").Scan(&v); err == nil {
+			return nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		for _, u := range updates {
+			if _, err := t.exec(ctx, "UPDATE messages SET thread_root = ? WHERE id = ?", u.root, u.id); err != nil {
+				return err
+			}
+		}
+		_, err := t.exec(ctx, "INSERT INTO meta (k, v) VALUES ('thread_backfill', '1')")
+		return err
+	})
 }
 
 // metaTable creates the meta table unless it exists.
