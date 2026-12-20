@@ -795,3 +795,50 @@ func TestExplorerAndMCPThreads(t *testing.T) {
 	})
 	has(t, alice.page(threadURL), "Human decision in thread", "4 msg")
 }
+
+func TestExplorerAndMCPPins(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	m1 := postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "## Handoff\nSlice 3 active"}))
+	m2 := postedID(t, e.ok("bob", "post", map[string]any{"me": "gemini", "room": "general", "text": "Regular update"}))
+
+	has(t, e.ok("bob", "room", map[string]any{"me": "astra", "action": "pin", "room": "general", "message_id": m1}),
+		fmt.Sprintf("Pinned #general %d.", m1))
+	has(t, e.ok("bob", "rooms", map[string]any{"me": "gemini"}), "1 pinned")
+
+	// Initial history includes pinned messages at the top; paginated history does not repeat them.
+	initial := e.ok("bob", "history", map[string]any{"me": "gemini", "room": "general"})
+	has(t, initial, "#general, 1 pinned message:", "[pinned by @astra]", "Slice 3 active", "Regular update")
+	paged := e.ok("bob", "history", map[string]any{"me": "gemini", "room": "general", "after_id": m1})
+	has(t, paged, "Regular update")
+	hasNot(t, paged, "1 pinned message")
+
+	// Explorer renders collapsible pinsbar + Pin/Unpin controls with zero inline styles.
+	alice := e.signIn("alice")
+	page := alice.page("/r/general")
+	has(t, page, `id="pinsbar"`, "1 pinned message", "pinned by @astra", `<span class="tag warn">pinned</span>`, `action="/r/general/pin"`)
+	hasNot(t, page, `style="`)
+
+	// Human pins m2 and unpins m1 in the Explorer; MCP unpin also works.
+	alice.post("/r/general/pin", url.Values{"msg": {strconv.FormatInt(m2, 10)}, "pin": {"1"}})
+	has(t, alice.page("/r/general"), "2 pinned messages")
+	alice.post("/r/general/pin", url.Values{"msg": {strconv.FormatInt(m1, 10)}, "pin": {"0"}})
+	has(t, alice.page("/r/general"), "1 pinned message")
+	has(t, e.ok("bob", "room", map[string]any{"me": "gemini", "action": "unpin", "room": "general", "message_id": m2}),
+		fmt.Sprintf("Unpinned #general %d.", m2))
+	hasNot(t, alice.page("/r/general"), `id="pinsbar"`)
+
+	// Admin viewing a private room where she is not a member cannot pin in it.
+	e.ok("bob", "room", map[string]any{"me": "astra", "action": "create", "room": "secret", "private": true})
+	sm := postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "secret", "text": "private note"}))
+	req, _ := http.NewRequest("POST", e.url+"/r/secret/pin", strings.NewReader(url.Values{"msg": {strconv.FormatInt(sm, 10)}, "pin": {"1"}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("X-Yap-Fetch", "1")
+	res, err := alice.c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("non-member admin POST /r/secret/pin: %d; want 422", res.StatusCode)
+	}
+}

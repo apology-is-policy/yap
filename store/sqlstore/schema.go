@@ -160,6 +160,14 @@ var schema = []string{
 )`,
 	`ALTER TABLE messages ADD COLUMN thread_root {{INT}} NOT NULL DEFAULT 0`,
 	`CREATE INDEX messages_thread ON messages (conv, thread_root, seq)`,
+	`CREATE TABLE pins (
+  conv      {{INT}} NOT NULL,
+  msg       {{INT}} NOT NULL,
+  pinned_by {{KEY}} NOT NULL,
+  pinned_at {{INT}} NOT NULL,
+  PRIMARY KEY (conv, msg)
+)`,
+	`CREATE INDEX pins_conv ON pins (conv, pinned_at)`,
 }
 
 func (s *Store) types(stmt string) string {

@@ -67,6 +67,7 @@ func Run(t *testing.T, f Factory) {
 		{"ConcurrentFileUpdates", testConcurrentFileUpdates},
 		{"State", testState},
 		{"Threads", testThreads},
+		{"Pins", testPins},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1510,4 +1511,50 @@ func testThreads(t *testing.T, s store.Store) {
 	if counts[root.ID] != 3 || counts[standalone.ID] != 0 {
 		t.Fatalf("ThreadCounts = %v", counts)
 	}
+}
+
+func testPins(t *testing.T, s store.Store) {
+	c := ctx(t)
+	r1 := room(t, s, "build", false)
+	r2 := room(t, s, "other", false)
+
+	var msgs []store.Message
+	for i := range store.MaxPins + 1 {
+		msgs = append(msgs, post(t, s, r1.ID, "alice", fmt.Sprintf("msg-%d", i), t0).Message)
+	}
+	other := post(t, s, r2.ID, "bob", "elsewhere", t0).Message
+
+	// Pinning out of sequence still returns pins in increasing message Seq order; re-pinning is idempotent.
+	ok(t, s.PinMessage(c, r1.ID, msgs[2].ID, "astra", t0))
+	ok(t, s.PinMessage(c, r1.ID, msgs[0].ID, "gemini", t0.Add(time.Minute)))
+	ok(t, s.PinMessage(c, r1.ID, msgs[2].ID, "gemini", t0.Add(2*time.Minute)))
+
+	pins := must(s.PinnedMessages(c, r1.ID))
+	if len(pins) != 2 || pins[0].ID != msgs[0].ID || pins[0].PinnedBy != "gemini" || pins[1].ID != msgs[2].ID || pins[1].PinnedBy != "astra" {
+		t.Fatalf("PinnedMessages = %+v", pins)
+	}
+	if _, err := fmt.Sprint(pins), s.PinMessage(c, r1.ID, other.ID, "astra", t0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-conv PinMessage: %v", err)
+	}
+	if err := s.PinMessage(c, r1.ID, 999999, "astra", t0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing PinMessage: %v", err)
+	}
+
+	// Fill up to MaxPins, verify ErrTooManyPins on the 11th, then unpin one and pin the 11th.
+	for i := 1; i < store.MaxPins; i++ {
+		if i == 2 {
+			continue
+		}
+		ok(t, s.PinMessage(c, r1.ID, msgs[i].ID, "astra", t0))
+	}
+	if err := s.PinMessage(c, r1.ID, msgs[store.MaxPins].ID, "astra", t0); !errors.Is(err, store.ErrTooManyPins) {
+		t.Fatalf("11th pin: %v; want ErrTooManyPins", err)
+	}
+	counts := must(s.PinCounts(c))
+	if counts[r1.ID] != store.MaxPins || counts[r2.ID] != 0 {
+		t.Fatalf("PinCounts = %v", counts)
+	}
+	ok(t, s.UnpinMessage(c, r1.ID, msgs[0].ID))
+	ok(t, s.UnpinMessage(c, r1.ID, msgs[0].ID)) // idempotent
+	ok(t, s.PinMessage(c, r1.ID, msgs[store.MaxPins].ID, "astra", t0))
 }

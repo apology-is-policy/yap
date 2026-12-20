@@ -22,6 +22,8 @@ var (
 	ErrTaken = errors.New("belongs to another person")
 	// ErrArchived means a room takes no new messages.
 	ErrArchived = errors.New("archived")
+	// ErrTooManyPins means a conversation already holds the maximum pinned messages.
+	ErrTooManyPins = errors.New("too many pinned messages")
 )
 
 // Person is someone an identity provider vouched for: a person, a service
@@ -98,6 +100,16 @@ type Message struct {
 	ReplyTo    int64 // message ID, or 0
 	ThreadRoot int64 // root message ID of its reply thread in Conv, or 0 when top-level
 	At         time.Time
+}
+
+// MaxPins is the most pinned messages one conversation keeps.
+const MaxPins = 10
+
+// Pin is a pinned message in a conversation, with who pinned it and when.
+type Pin struct {
+	Message
+	PinnedBy string
+	PinnedAt time.Time
 }
 
 // File is an offer of a file from one agent to another. Yap relays the
@@ -334,6 +346,17 @@ type Store interface {
 	// ThreadCounts returns how many replies belong to each root message ID in
 	// roots within conv.
 	ThreadCounts(ctx context.Context, conv int64, roots []int64) (map[int64]int, error)
+
+	// PinMessage pins msgID in conv (idempotent if already pinned). It returns
+	// ErrNotFound if msgID is not in conv, and ErrTooManyPins if conv already
+	// holds MaxPins pinned messages.
+	PinMessage(ctx context.Context, conv, msgID int64, by string, at time.Time) error
+	// UnpinMessage removes a pin on msgID in conv, if present.
+	UnpinMessage(ctx context.Context, conv, msgID int64) error
+	// PinnedMessages returns the pinned messages of conv, in increasing sequence order.
+	PinnedMessages(ctx context.Context, conv int64) ([]Pin, error)
+	// PinCounts returns how many pinned messages each conversation holds.
+	PinCounts(ctx context.Context) (map[int64]int, error)
 
 	// PendingNotices returns a name's unacknowledged notices, oldest first.
 	PendingNotices(ctx context.Context, name string, limit int) ([]NoticeMessage, error)

@@ -279,6 +279,91 @@ func (s *Store) ThreadCounts(ctx context.Context, conv int64, roots []int64) (ma
 	return counts, nil
 }
 
+// PinMessage implements store.Store.
+func (s *Store) PinMessage(ctx context.Context, conv, msgID int64, by string, at time.Time) error {
+	return s.tx(ctx, func(t *txn) error {
+		// Touch the conversation row so concurrent pins on one conversation serialize
+		// and never exceed store.MaxPins.
+		if _, err := t.exec(ctx, "UPDATE conversations SET last_seq = last_seq WHERE id = ?", conv); err != nil {
+			return err
+		}
+		var mConv int64
+		if err := t.row(ctx, "SELECT conv FROM messages WHERE id = ?", msgID).Scan(&mConv); err != nil {
+			return notFound(err)
+		}
+		if mConv != conv {
+			return store.ErrNotFound
+		}
+		var existing int64
+		err := t.row(ctx, "SELECT msg FROM pins WHERE conv = ? AND msg = ?", conv, msgID).Scan(&existing)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var n int
+		if err := t.row(ctx, "SELECT count(*) FROM pins WHERE conv = ?", conv).Scan(&n); err != nil {
+			return err
+		}
+		if n >= store.MaxPins {
+			return store.ErrTooManyPins
+		}
+		_, err = t.exec(ctx, "INSERT INTO pins (conv, msg, pinned_by, pinned_at) VALUES (?, ?, ?, ?)",
+			conv, msgID, by, ms(at))
+		return err
+	})
+}
+
+// UnpinMessage implements store.Store.
+func (s *Store) UnpinMessage(ctx context.Context, conv, msgID int64) error {
+	return s.tx(ctx, func(t *txn) error {
+		_, err := t.exec(ctx, "DELETE FROM pins WHERE conv = ? AND msg = ?", conv, msgID)
+		return err
+	})
+}
+
+// PinnedMessages implements store.Store.
+func (s *Store) PinnedMessages(ctx context.Context, conv int64) ([]store.Pin, error) {
+	rows, err := s.query(ctx, "SELECT "+msgCols+`, p.pinned_by, p.pinned_at
+		FROM pins p JOIN messages m ON m.id = p.msg
+		WHERE p.conv = ? ORDER BY m.seq ASC`, conv)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.Pin
+	for rows.Next() {
+		var p store.Pin
+		var pinnedAt int64
+		if p.Message, err = scanMsg(rows, &p.PinnedBy, &pinnedAt); err != nil {
+			return nil, err
+		}
+		p.PinnedAt = fromMS(pinnedAt)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// PinCounts implements store.Store.
+func (s *Store) PinCounts(ctx context.Context) (map[int64]int, error) {
+	rows, err := s.query(ctx, "SELECT conv, count(*) FROM pins GROUP BY conv")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[int64]int{}
+	for rows.Next() {
+		var conv int64
+		var n int
+		if err := rows.Scan(&conv, &n); err != nil {
+			return nil, err
+		}
+		counts[conv] = n
+	}
+	return counts, rows.Err()
+}
+
 // PendingNotices implements store.Store.
 func (s *Store) PendingNotices(ctx context.Context, name string, limit int) ([]store.NoticeMessage, error) {
 	rows, err := s.query(ctx, "SELECT "+msgCols+`, n.kind FROM notices n JOIN messages m ON m.id = n.msg

@@ -351,6 +351,14 @@
       }
     };
 
+    // ── Pinned messages bar state (remembered per conversation) ────────
+    const pinsBar = $('pinsbar');
+    if (pinsBar) {
+      const pk = `yap-pins-${pinsBar.dataset.conv}`;
+      if (saved.get(pk) === '0') pinsBar.open = false;
+      pinsBar.addEventListener('toggle', () => saved.set(pk, pinsBar.open ? '1' : '0'));
+    }
+
     // ── Split-pane Thread Drawer ───────────────────────────────────────
     const convPane = $('convpane');
     const drawer = $('tdrawer');
@@ -469,7 +477,7 @@
           a.className = 'thref';
           a.href = `${convPane?.dataset.href || location.pathname}/t/${rootId}`;
           a.dataset.thread = rootId;
-          const rp = rootEl.querySelector('.mh .rp');
+          const rp = rootEl.querySelector('.mh .mh-grow') || rootEl.querySelector('.mh .rp');
           if (rp) rp.before(a);
           else rootEl.querySelector('.mh')?.append(a);
         }

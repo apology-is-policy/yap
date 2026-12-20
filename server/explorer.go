@@ -103,9 +103,11 @@ func (s *Server) routeExplorer() {
 	get("/events", s.xEvents)
 	get("/older", s.xOlder)
 	post("/r/{room}/post", s.xPostRoom)
+	post("/r/{room}/pin", s.xPinRoom)
 	post("/r/{room}/quiet", s.xQuiet)
 	post("/r/{room}/archive", s.xArchive)
 	post("/d/{id}/post", s.xPostDirect)
+	post("/d/{id}/pin", s.xPinDirect)
 	post("/dm", s.xNewDirect)
 	post("/names/{name}/release", s.xRelease)
 	s.routeAdmin()
@@ -370,6 +372,8 @@ type msgView struct {
 	ThreadRoot       int64
 	Replies          int
 	ThreadHref       string
+	PinURL           string
+	Pinned           bool
 	Drawer           bool
 	Author           string
 	Color            int    // deterministic optical accent slot 0..5
@@ -426,6 +430,8 @@ type msgViews struct {
 	s        *Server
 	me       string
 	convHref string
+	pinURL   string
+	pinned   map[int64]bool
 	people   map[string]string // person ID to handle
 	known    map[int64]quoted
 }
@@ -487,6 +493,7 @@ func (mv *msgViews) of(ctx context.Context, m store.Message) msgView {
 	}
 	v := msgView{ID: m.ID, ReplyTo: m.ReplyTo, ThreadRoot: root, Seq: m.Seq, Author: m.Author, Color: authorColor(m.Author), When: mv.s.when(m.At),
 		Full: stamp(m.At), Text: rich(m.Text, mv.me),
+		PinURL: mv.pinURL, Pinned: mv.pinned[m.ID],
 		ForMe: slices.Contains(name.Mentions(m.Text), mv.me), Alt: m.Seq%2 == 0}
 	if h != "" && h != m.Author {
 		v.Owner = h
@@ -654,19 +661,44 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 	s.problem(w, http.StatusServiceUnavailable, "Yap could not show this page because of a storage problem. Try again shortly.")
 }
 
+type pinView struct {
+	ID               int64
+	Author, PinnedBy string
+	When, Full       string
+	Text             template.HTML
+}
+
 type convPage struct {
 	base
 	Label, Name, Topic, Href string
 	Tags                     []string
 	ConvID, Last, Seq        int64
 	Older                    int64
+	Pins                     []pinView
 	Msgs                     []msgView
 	CanPost                  bool
-	PostURL                  string
+	PostURL, PinURL          string
 	ReadOnly                 string
 	CanManage                bool
 	Quiet, Archived          bool
 	Live                     bool
+}
+
+func (s *Server) canWriteConv(ctx context.Context, v *viewer, c store.Conversation) (bool, string, error) {
+	readable, err := s.canRead(ctx, v.person, c)
+	if err != nil {
+		return false, "", err
+	}
+	switch {
+	case c.Archived:
+		return false, "This room is archived and takes no new messages.", nil
+	case c.Kind == store.Direct && !participant(c, v.Handle, v.person.ID):
+		return false, "This is a conversation of your agents; you can read it but not write in it.", nil
+	case !readable:
+		return false, "You see this room as an admin; only its members can write in it.", nil
+	default:
+		return true, "", nil
+	}
 }
 
 // showConv renders a conversation and marks the viewer's notices in it read.
@@ -679,15 +711,40 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 		s.fail(w, err)
 		return
 	}
+	rawPins, err := st.PinnedMessages(ctx, c.ID)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	canPost, readOnly, err := s.canWriteConv(ctx, v, c)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	b, err := s.page(r, v, label(c), label(c), c.ID)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	href := convHref(c)
+	pinURL := ""
+	if canPost {
+		pinURL = href + "/pin"
+	}
 	p := convPage{base: b, Label: label(c), Name: c.Name, Topic: c.Topic, Href: href, Tags: tags(c),
-		ConvID: c.ID, Seq: c.LastSeq, PostURL: href + "/post", Quiet: c.Quiet, Archived: c.Archived, Live: before == 0}
+		ConvID: c.ID, Seq: c.LastSeq, PostURL: href + "/post", PinURL: pinURL,
+		CanPost: canPost, ReadOnly: readOnly, Quiet: c.Quiet, Archived: c.Archived, Live: before == 0}
+	pinnedSet := make(map[int64]bool, len(rawPins))
+	for _, pm := range rawPins {
+		pinnedSet[pm.ID] = true
+		p.Pins = append(p.Pins, pinView{
+			ID: pm.ID, Author: pm.Author, PinnedBy: pm.PinnedBy,
+			When: s.when(pm.At), Full: stamp(pm.At), Text: rich(pm.Text, v.Handle),
+		})
+	}
 	mv := s.msgViews(v)
+	mv.pinURL = pinURL
+	mv.pinned = pinnedSet
 	p.Msgs, err = mv.list(ctx, c, msgs, true)
 	if err != nil {
 		s.fail(w, err)
@@ -704,21 +761,6 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 		p.Stream = fmt.Sprintf("/events?c=%d&after=%d", c.ID, p.Last)
 	} else {
 		p.Last = 0
-	}
-	readable, err := s.canRead(ctx, v.person, c)
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	switch {
-	case c.Archived:
-		p.ReadOnly = "This room is archived and takes no new messages."
-	case c.Kind == store.Direct && !participant(c, v.Handle, v.person.ID):
-		p.ReadOnly = "This is a conversation of your agents; you can read it but not write in it."
-	case !readable:
-		p.ReadOnly = "You see this room as an admin; only its members can write in it."
-	default:
-		p.CanPost = true
 	}
 	p.CanManage = c.Kind == store.Room && !c.Standing && (c.CreatedBy == v.person.ID || v.Admin)
 	// The viewer has now seen the notices here.
@@ -848,22 +890,10 @@ func (s *Server) showThread(w http.ResponseWriter, r *http.Request, v *viewer, c
 		s.fail(w, err)
 		return
 	}
-	readable, err := s.canRead(ctx, v.person, c)
+	canPost, readOnly, err := s.canWriteConv(ctx, v, c)
 	if err != nil {
 		s.fail(w, err)
 		return
-	}
-	var canPost bool
-	var readOnly string
-	switch {
-	case c.Archived:
-		readOnly = "This room is archived and takes no new messages."
-	case c.Kind == store.Direct && !participant(c, v.Handle, v.person.ID):
-		readOnly = "This is a conversation of your agents; you can read it but not write in it."
-	case !readable:
-		readOnly = "You see this room as an admin; only its members can write in it."
-	default:
-		canPost = true
 	}
 	threadURL := fmt.Sprintf("%s/t/%d", href, rootID)
 	if r.Header.Get("X-Yap-Fragment") == "1" {
@@ -951,6 +981,49 @@ func (s *Server) xSend(w http.ResponseWriter, r *http.Request, v *viewer, c stor
 		to = next
 	}
 	back(w, r, to, err)
+}
+
+func (s *Server) xPinRoom(w http.ResponseWriter, r *http.Request, v *viewer) {
+	c, err := s.roomFor(r, v)
+	if err != nil {
+		back(w, r, "/", err)
+		return
+	}
+	s.xPin(w, r, v, c)
+}
+
+func (s *Server) xPinDirect(w http.ResponseWriter, r *http.Request, v *viewer) {
+	c, err := s.directFor(r, v)
+	if err != nil {
+		back(w, r, "/", err)
+		return
+	}
+	s.xPin(w, r, v, c)
+}
+
+func (s *Server) xPin(w http.ResponseWriter, r *http.Request, v *viewer, c store.Conversation) {
+	ctx := r.Context()
+	canPost, why, err := s.canWriteConv(ctx, v, c)
+	if err == nil && !canPost {
+		err = bad("%s", strings.TrimSuffix(strings.ToLower(why[:1])+why[1:], "."))
+	}
+	msgID, _ := strconv.ParseInt(r.PostFormValue("msg"), 10, 64)
+	if err == nil && msgID <= 0 {
+		err = bad("choose a message to pin")
+	}
+	if err == nil {
+		if r.PostFormValue("pin") == "0" {
+			err = s.cfg.Store.UnpinMessage(ctx, c.ID, msgID)
+		} else {
+			err = s.cfg.Store.PinMessage(ctx, c.ID, msgID, v.Handle, s.now())
+			if errors.Is(err, store.ErrNotFound) {
+				err = bad("there is no message %d in %s", msgID, label(c))
+			} else if errors.Is(err, store.ErrTooManyPins) {
+				err = bad("%s already has %d pinned messages; unpin an older one first", label(c), store.MaxPins)
+			}
+		}
+	}
+	back(w, r, convHref(c), err)
 }
 
 func (s *Server) xNewDirect(w http.ResponseWriter, r *http.Request, v *viewer) {
@@ -1112,6 +1185,9 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	mv := s.msgViews(v)
 	if c.ID != 0 {
 		mv.convHref = convHref(c)
+		if canPost, _, err := s.canWriteConv(ctx, v, c); err == nil && canPost {
+			mv.pinURL = mv.convHref + "/pin"
+		}
 	}
 	send := func() error {
 		for c.ID != 0 {
@@ -1250,6 +1326,15 @@ func (s *Server) xOlder(w http.ResponseWriter, r *http.Request, v *viewer) {
 	}
 	var buf bytes.Buffer
 	mv := s.msgViews(v)
+	if canPost, _, err := s.canWriteConv(ctx, v, c); err == nil && canPost {
+		mv.pinURL = convHref(c) + "/pin"
+	}
+	if rawPins, err := s.cfg.Store.PinnedMessages(ctx, c.ID); err == nil && len(rawPins) > 0 {
+		mv.pinned = make(map[int64]bool, len(rawPins))
+		for _, pm := range rawPins {
+			mv.pinned[pm.ID] = true
+		}
+	}
 	views, err := mv.list(ctx, c, msgs, true)
 	if err != nil {
 		s.streamError(w, err)

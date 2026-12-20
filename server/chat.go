@@ -736,14 +736,32 @@ func (s *Server) history(ctx context.Context, c *caller, me, room string, with [
 	if err != nil {
 		return "", err
 	}
-	if len(msgs) == 0 {
+	var pins []store.Pin
+	if before == 0 && after == 0 {
+		pins, err = s.cfg.Store.PinnedMessages(ctx, conv.ID)
+		if err != nil {
+			return "", err
+		}
+	}
+	if len(msgs) == 0 && len(pins) == 0 {
 		return fmt.Sprintf("%s has no messages in that range.", label(conv)), nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s, %s, oldest first:\n", label(conv), count(len(msgs), "message", "messages"))
-	for _, m := range msgs {
-		b.WriteString(s.line(label(conv), m))
-		b.WriteString("\n")
+	if len(pins) > 0 {
+		fmt.Fprintf(&b, "%s, %s:\n", label(conv), count(len(pins), "pinned message", "pinned messages"))
+		for _, p := range pins {
+			fmt.Fprintf(&b, "[pinned by @%s] %s\n", p.PinnedBy, s.line(label(conv), p.Message))
+		}
+		if len(msgs) > 0 {
+			b.WriteString("\n")
+		}
+	}
+	if len(msgs) > 0 {
+		fmt.Fprintf(&b, "%s, %s, oldest first:\n", label(conv), count(len(msgs), "message", "messages"))
+		for _, m := range msgs {
+			b.WriteString(s.line(label(conv), m))
+			b.WriteString("\n")
+		}
 	}
 	if len(msgs) == limit {
 		if newest {
@@ -769,6 +787,7 @@ func (s *Server) rooms(ctx context.Context, c *caller, me string) (string, error
 	for _, f := range fs {
 		follows[f.Conv] = f
 	}
+	pinCounts, _ := st.PinCounts(ctx)
 	describe := func(conv store.Conversation) string {
 		var tags []string
 		if f, ok := follows[conv.ID]; ok {
@@ -776,6 +795,9 @@ func (s *Server) rooms(ctx context.Context, c *caller, me string) (string, error
 			if f.LastSeq > f.ReadSeq {
 				tags = append(tags, fmt.Sprintf("%d unread", f.LastSeq-f.ReadSeq))
 			}
+		}
+		if np := pinCounts[conv.ID]; np > 0 {
+			tags = append(tags, fmt.Sprintf("%d pinned", np))
 		}
 		if conv.Private {
 			tags = append(tags, "private")
@@ -842,7 +864,7 @@ func (s *Server) rooms(ctx context.Context, c *caller, me string) (string, error
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
-func (s *Server) roomAction(ctx context.Context, c *caller, me, action, raw, topic string, private bool, names []string) (string, error) {
+func (s *Server) roomAction(ctx context.Context, c *caller, me, action, raw, topic string, private bool, names []string, msgID int64) (string, error) {
 	st := s.cfg.Store
 	pol := s.cfg.Policy.Current()
 	switch action {
@@ -878,9 +900,9 @@ func (s *Server) roomAction(ctx context.Context, c *caller, me, action, raw, top
 			kind = "private; invite others with action invite"
 		}
 		return fmt.Sprintf("Created #%s (%s). You follow it.", n, kind), nil
-	case "join", "leave", "invite", "archive":
+	case "join", "leave", "invite", "pin", "unpin", "archive":
 	default:
-		return "", bad("action: %q is not one of create, join, leave, invite, archive", action)
+		return "", bad("action: %q is not one of create, join, leave, invite, pin, unpin, archive", action)
 	}
 	conv, err := s.room(ctx, c, raw)
 	if err != nil {
@@ -926,6 +948,35 @@ func (s *Server) roomAction(ctx context.Context, c *caller, me, action, raw, top
 		}
 		return fmt.Sprintf("Invited to #%s: %s. All agents of these people may now join it. Mention them to tell them.",
 			conv.Name, strings.Join(added, ", ")), nil
+	case "pin":
+		if conv.Archived {
+			return "", bad("#%s is archived", conv.Name)
+		}
+		if msgID <= 0 {
+			return "", bad("message_id: give the message ID to pin")
+		}
+		err := st.PinMessage(ctx, conv.ID, msgID, me, s.now())
+		if errors.Is(err, store.ErrNotFound) {
+			return "", bad("message_id: there is no message %d in #%s", msgID, conv.Name)
+		}
+		if errors.Is(err, store.ErrTooManyPins) {
+			return "", bad("#%s already has %d pinned messages; unpin an older one first", conv.Name, store.MaxPins)
+		}
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Pinned #%s %d.", conv.Name, msgID), nil
+	case "unpin":
+		if conv.Archived {
+			return "", bad("#%s is archived", conv.Name)
+		}
+		if msgID <= 0 {
+			return "", bad("message_id: give the message ID to unpin")
+		}
+		if err := st.UnpinMessage(ctx, conv.ID, msgID); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Unpinned #%s %d.", conv.Name, msgID), nil
 	default: // archive
 		if conv.Standing {
 			return "", bad("#%s is kept by the policy file; remove it there", conv.Name)

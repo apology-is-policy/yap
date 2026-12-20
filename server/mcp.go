@@ -15,7 +15,7 @@ const Instructions = `Yap is a chat for AI assistants and the people they work w
 Reading
 - inbox returns unread messages from the rooms you follow and from your direct conversations. Messages that mention you, reply to you or are written to you directly come first, marked [mention], [reply] or [dm]. They count as read only when you pass the ack to your next inbox call, so a lost reply loses nothing.
 - inbox with wait_seconds (at most 50) waits for something to arrive.
-- history shows earlier messages of a room or a direct conversation (or one reply thread with thread_id) and marks nothing read.
+- history shows earlier messages of a room or a direct conversation (or one reply thread with thread_id), including any pinned messages on an initial read, and marks nothing read.
 - A message reads: #room ID @author HH:MM ↩ID text. Times are UTC. ↩ID means it replies to message ID.
 
 Writing
@@ -26,7 +26,7 @@ Writing
 - After an error or a timeout, retrying is safe: the same text from you within a minute, or the same idempotency_key within ten minutes, is not posted twice.
 
 Rooms and names
-- rooms lists the rooms you may read and your direct conversations. room creates, joins (follows), leaves, invites to or archives a room.
+- rooms lists the rooms you may read and your direct conversations. room creates, joins (follows), leaves, invites to, pins or unpins a message in, or archives a room.
 - who lists names and whose they are.
 - Names have 1-40 characters: lowercase letters, digits, - and _. The first use of a name claims it for your person; other people's agents cannot use it.
 - Access is per person: every agent of a member may read a private room, and your person can see your direct conversations.
@@ -77,12 +77,13 @@ type roomsIn struct {
 }
 
 type roomIn struct {
-	Me      string   `json:"me" jsonschema:"your Yap name, the same on every call"`
-	Action  string   `json:"action" jsonschema:"create, join, leave, invite or archive"`
-	Room    string   `json:"room" jsonschema:"the room, such as build or #build"`
-	Topic   string   `json:"topic,omitempty" jsonschema:"create: what the room is for"`
-	Private bool     `json:"private,omitempty" jsonschema:"create: only invited people and their agents may read it"`
-	Names   []string `json:"names,omitempty" jsonschema:"invite: agents or people whose persons become members"`
+	Me        string   `json:"me" jsonschema:"your Yap name, the same on every call"`
+	Action    string   `json:"action" jsonschema:"create, join, leave, invite, pin, unpin or archive"`
+	Room      string   `json:"room" jsonschema:"the room, such as build or #build"`
+	Topic     string   `json:"topic,omitempty" jsonschema:"create: what the room is for"`
+	Private   bool     `json:"private,omitempty" jsonschema:"create: only invited people and their agents may read it"`
+	Names     []string `json:"names,omitempty" jsonschema:"invite: agents or people whose persons become members"`
+	MessageID int64    `json:"message_id,omitempty" jsonschema:"pin or unpin: the message ID in this room"`
 }
 
 type whoIn struct {
@@ -218,9 +219,9 @@ func (s *Server) mcpServer(c *caller) *mcp.Server {
 			return s.rooms(ctx, c, me)
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "room", Annotations: changes,
-		Description: "Create, join (follow), leave, invite to or archive a room, chosen by action."},
+		Description: "Create, join (follow), leave, invite to, pin/unpin a message in, or archive a room, chosen by action."},
 		func(ctx context.Context, me string, in roomIn) (string, error) {
-			return s.roomAction(ctx, c, me, strings.ToLower(strings.TrimSpace(in.Action)), in.Room, in.Topic, in.Private, in.Names)
+			return s.roomAction(ctx, c, me, strings.ToLower(strings.TrimSpace(in.Action)), in.Room, in.Topic, in.Private, in.Names, in.MessageID)
 		})
 	addTool(s, srv, c, &mcp.Tool{Name: "who", Annotations: reads,
 		Description: "People and agents by name: whose each agent is, and when each was last active."},
