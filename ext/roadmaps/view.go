@@ -20,11 +20,11 @@ func (*Extension) CSS() string {
 .rm-card { display: grid; gap: 10px; }
 .rm-card.done { opacity: .82; }
 .rm-head { display: flex; align-items: baseline; gap: 9px; flex-wrap: wrap; }
-.rm-title { color: var(--text); font-weight: 600; font-size: 14.5px; }
+.rm-title { color: var(--text); font-weight: 600; font-size: 15.5px; }
 .rm-head .tag.active { border-color: var(--amber-muted); background: var(--amber-tint); color: var(--amber); }
 .rm-head .tag.done { border-color: var(--success); background: var(--success-tint); color: var(--success); }
-.rm-meta { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; color: var(--dim); font-family: var(--mono); font-size: 11px; }
-.rm-desc { margin: 0; color: var(--secondary); font-size: 13px; }
+.rm-meta { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; color: var(--dim); font-family: var(--mono); font-size: 12px; }
+.rm-desc { margin: 0; color: var(--secondary); font-size: 14px; }
 
 .rm-track {
   display: grid;
@@ -98,11 +98,11 @@ func (*Extension) CSS() string {
   font-size: 9.5px;
   line-height: 14px;
 }
-.rm-num { margin-top: 4px; color: var(--dim); font-family: var(--mono); font-size: 9.5px; }
+.rm-num { margin-top: 4px; color: var(--dim); font-family: var(--mono); font-size: 10px; }
 .rm-lbl {
   margin-top: 1px;
   color: var(--secondary);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.25;
   max-width: 120px;
   overflow-wrap: anywhere;
@@ -140,16 +140,16 @@ func (*Extension) CSS() string {
   gap: 4px;
 }
 .rm-card.done .rm-now { border-left-color: var(--success); }
-.rm-now-hd { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; color: var(--amber); }
+.rm-now-hd { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 13px; color: var(--amber); }
 .rm-card.done .rm-now-hd { color: var(--success); }
-.rm-now-desc { color: var(--secondary); font-size: 12.5px; }
-.rm-note { color: var(--body-text); font-size: 13.5px; }
+.rm-now-desc { color: var(--secondary); font-size: 13.5px; }
+.rm-note { color: var(--body-text); font-size: 14.5px; }
 
 .rm-details summary {
   cursor: pointer;
   color: var(--dim);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: .08em;
   text-transform: uppercase;
   user-select: none;
@@ -163,10 +163,10 @@ func (*Extension) CSS() string {
   flex-wrap: wrap;
   padding: 5px 4px;
   border-bottom: 1px solid var(--separator);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 .rm-li.det { padding-left: 22px; }
-.rm-li .st { font-family: var(--mono); font-size: 11px; color: var(--dim); width: 2.2em; flex: none; }
+.rm-li .st { font-family: var(--mono); font-size: 12px; color: var(--dim); width: 2.2em; flex: none; }
 .rm-li.done .st { color: var(--success); }
 .rm-li.active .st { color: var(--amber); font-weight: 700; }
 .rm-li .nm { font-family: var(--mono); color: var(--text); font-weight: 600; }

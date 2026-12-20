@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -652,4 +653,97 @@ func TestExplorerAdminAndLedger(t *testing.T) {
 	// Admin can release a claimed agent name.
 	alice.post("/admin/names/gemini/release", nil)
 	hasNot(t, alice.page("/admin"), `<b>@gemini</b>`)
+}
+
+func TestExplorerThemeContrastISO40500(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	alice := e.signIn("alice")
+	css := alice.page("/assets/explorer.css")
+	has(t, css, "font: 15px/1.55 var(--sans)", "code, pre { font-family: var(--mono); font-size: 13px; }")
+
+	blockRe := regexp.MustCompile(`(?s)(:root(?:\[data-theme=[^\]]+\])?(?:,\s*:root\[data-theme=[^\]]+\])?)\s*\{\s*/\*\s*([^*]+?)\s*\*/([^}]+)\}`)
+	varRe := regexp.MustCompile(`(--[\w-]+):\s*([^;]+);`)
+	rgbaRe := regexp.MustCompile(`rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\)`)
+
+	parseHex := func(h string) (uint8, uint8, uint8) {
+		h = strings.TrimSpace(strings.TrimPrefix(h, "#"))
+		v, err := strconv.ParseUint(h, 16, 32)
+		if err != nil || len(h) != 6 {
+			t.Fatalf("bad hex %q: %v", h, err)
+		}
+		return uint8(v >> 16), uint8(v >> 8), uint8(v)
+	}
+	overRGBA := func(bg, rgba string) string {
+		m := rgbaRe.FindStringSubmatch(strings.TrimSpace(rgba))
+		if m == nil {
+			t.Fatalf("bad rgba %q", rgba)
+		}
+		fr, _ := strconv.Atoi(m[1])
+		fg, _ := strconv.Atoi(m[2])
+		fb, _ := strconv.Atoi(m[3])
+		a, _ := strconv.ParseFloat(m[4], 64)
+		br, bgc, bb := parseHex(bg)
+		r := int(math.Round(float64(fr)*a + float64(br)*(1-a)))
+		g := int(math.Round(float64(fg)*a + float64(bgc)*(1-a)))
+		b := int(math.Round(float64(fb)*a + float64(bb)*(1-a)))
+		return fmt.Sprintf("#%02X%02X%02X", r, g, b)
+	}
+	relLum := func(hex string) float64 {
+		ch := func(c uint8) float64 {
+			v := float64(c) / 255.0
+			if v <= 0.03928 {
+				return v / 12.92
+			}
+			return math.Pow((v+0.055)/1.055, 2.4)
+		}
+		r, g, b := parseHex(hex)
+		return 0.2126*ch(r) + 0.7152*ch(g) + 0.0722*ch(b)
+	}
+	contrast := func(a, b string) float64 {
+		l1, l2 := relLum(a), relLum(b)
+		if l1 < l2 {
+			l1, l2 = l2, l1
+		}
+		return (l1 + 0.05) / (l2 + 0.05)
+	}
+	checkMin := func(theme, role, fg string, bgs ...string) {
+		for _, bg := range bgs {
+			if c := contrast(fg, bg); c < 4.50 {
+				t.Errorf("%s: %s (%s) on %s contrast %.2f < 4.50 (ISO/IEC 40500 AA)", theme, role, fg, bg, c)
+			}
+		}
+	}
+
+	blocks := blockRe.FindAllStringSubmatch(css, -1)
+	if len(blocks) != 15 {
+		t.Fatalf("found %d theme blocks; want 15", len(blocks))
+	}
+	for _, b := range blocks {
+		label := strings.TrimSpace(b[2])
+		v := map[string]string{}
+		for _, vm := range varRe.FindAllStringSubmatch(b[3], -1) {
+			v[vm[1]] = strings.TrimSpace(vm[2])
+		}
+		base := []string{v["--rail"], v["--header"], v["--pane"], v["--open"], v["--open-header"], v["--row-alt"], v["--msg-a"], v["--msg-b"], v["--code-bg"]}
+		withHover := append(append([]string{}, base...), v["--hover"])
+
+		checkMin(label, "--text", v["--text"], withHover...)
+		checkMin(label, "--body-text", v["--body-text"], base...)
+		checkMin(label, "--code-body", v["--code-body"], v["--code-bg"])
+		checkMin(label, "--secondary", v["--secondary"], withHover...)
+		checkMin(label, "--dim", v["--dim"], base...)
+		checkMin(label, "--path", v["--path"], base...)
+		checkMin(label, "--amber", v["--amber"], append(append([]string{}, base...), v["--amber-tint"])...)
+		checkMin(label, "--open on --amber (.mention.me)", v["--open"], v["--amber"])
+		checkMin(label, "--error", v["--error"], append(append([]string{}, base...), v["--error-tint"])...)
+		checkMin(label, "--success", v["--success"], append(append([]string{}, base...), v["--success-tint"])...)
+
+		for i := range 6 {
+			fg := v[fmt.Sprintf("--acc-%d", i)]
+			tint := v[fmt.Sprintf("--acc-%d-tint", i)]
+			checkMin(label, fmt.Sprintf("--acc-%d", i), fg,
+				v["--pane"], v["--open"], v["--msg-a"], v["--msg-b"],
+				overRGBA(v["--msg-a"], tint), overRGBA(v["--msg-b"], tint))
+		}
+	}
 }

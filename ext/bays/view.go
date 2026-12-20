@@ -16,14 +16,14 @@ func (*Extension) CSS() string {
 	return `
 .bay-card { display: grid; gap: 10px; }
 .bay-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-.bay-name { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); }
+.bay-name { font-family: var(--mono); font-size: 16px; font-weight: 700; color: var(--text); }
 .bay-dot { width: 8px; height: 8px; flex: none; background: var(--success); }
 .bay-dot.held { background: var(--amber); box-shadow: 0 0 8px var(--glow); }
 .bay-dot.expired { background: var(--error); }
 .bay-head .tag.free { border-color: var(--success); background: var(--success-tint); color: var(--success); }
 .bay-head .tag.held { border-color: var(--amber-muted); background: var(--amber-tint); color: var(--amber); }
 .bay-head .tag.expired { border-color: var(--error); background: var(--error-tint); color: var(--error); }
-.bay-desc { color: var(--secondary); font-size: 13px; }
+.bay-desc { color: var(--secondary); font-size: 14px; }
 .bay-act { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
 .bay-act form { margin: 0; }
 
@@ -36,12 +36,12 @@ func (*Extension) CSS() string {
   gap: 6px;
 }
 .bay-lease.expired { border-left-color: var(--error); background: var(--error-tint); }
-.bay-lh { display: flex; align-items: baseline; gap: 9px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; }
+.bay-lh { display: flex; align-items: baseline; gap: 9px; flex-wrap: wrap; font-family: var(--mono); font-size: 13px; }
 .bay-ttl { margin-left: auto; color: var(--amber); }
 .bay-lease.expired .bay-ttl { color: var(--error); }
-.bay-reason { color: var(--body-text); font-size: 13.5px; }
-.bay-phase { color: var(--secondary); font-family: var(--mono); font-size: 12px; }
-.bay-pids { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; color: var(--dim); }
+.bay-reason { color: var(--body-text); font-size: 14.5px; }
+.bay-phase { color: var(--secondary); font-family: var(--mono); font-size: 13px; }
+.bay-pids { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; color: var(--dim); }
 
 .bay-meter {
   height: 4px;
@@ -64,15 +64,15 @@ func (*Extension) CSS() string {
 .bay-bar.p10 { width: 100%; }
 
 .bay-q { display: grid; gap: 4px; }
-.bay-qh { color: var(--dim); font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; }
-.bay-pos { font-family: var(--mono); font-size: 11.5px; color: var(--amber); width: 2.2em; flex: none; }
+.bay-qh { color: var(--dim); font-family: var(--mono); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.bay-pos { font-family: var(--mono); font-size: 12.5px; color: var(--amber); width: 2.2em; flex: none; }
 .tag.offered { border-color: var(--amber-muted); background: var(--amber-tint); color: var(--amber); }
 
 .bay-hist summary {
   cursor: pointer;
   color: var(--dim);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   letter-spacing: .08em;
   text-transform: uppercase;
   user-select: none;
