@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -1177,6 +1178,16 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	}
 	events, cancel := s.events.Subscribe()
 	defer cancel()
+	seenNotices := map[int64]bool{}
+	var lastNotice int64
+	if ns, err := s.cfg.Store.PendingNotices(ctx, v.Handle, 200); err == nil {
+		for _, n := range ns {
+			seenNotices[n.ID] = true
+			if n.ID > lastNotice {
+				lastNotice = n.ID
+			}
+		}
+	}
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1232,6 +1243,53 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 		fmt.Fprintf(w, "event: activity\ndata: %d %d\n\n", ev.Conv, ev.Seq)
 		return rc.Flush()
 	}
+	type noticePayload struct {
+		ID      int64  `json:"id"`
+		Conv    int64  `json:"conv"`
+		Kind    string `json:"kind"`
+		Where   string `json:"where"`
+		Href    string `json:"href"`
+		Author  string `json:"author"`
+		Excerpt string `json:"excerpt"`
+	}
+	sendNotices := func() error {
+		ns, err := s.cfg.Store.PendingNotices(ctx, v.Handle, 200)
+		if err != nil {
+			return err
+		}
+		sent := false
+		for _, n := range ns {
+			if seenNotices[n.ID] || n.ID <= lastNotice {
+				continue
+			}
+			seenNotices[n.ID] = true
+			if n.ID > lastNotice {
+				lastNotice = n.ID
+			}
+			nc, err := s.visible(ctx, v, n.Conv)
+			if err != nil {
+				continue
+			}
+			b, err := json.Marshal(noticePayload{
+				ID:      n.ID,
+				Conv:    n.Conv,
+				Kind:    kindLabel(n.Kind),
+				Where:   label(nc),
+				Href:    fmt.Sprintf("%s#m%d", convHref(nc), n.ID),
+				Author:  n.Author,
+				Excerpt: excerpt(n.Text, 140),
+			})
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(w, "event: notice\ndata: %s\n\n", b)
+			sent = true
+		}
+		if sent {
+			return rc.Flush()
+		}
+		return nil
+	}
 	if send() != nil {
 		return
 	}
@@ -1253,6 +1311,11 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 					fmt.Fprint(w, "event: ext\ndata: *\n\n")
 				}
 				err = send()
+				if err == nil {
+					err = sendNotices()
+				}
+			case ev.Kind == store.EvNotice && ev.Name == v.Handle:
+				err = sendNotices()
 			case ev.Kind == store.EvState:
 				fmt.Fprintf(w, "event: ext\ndata: %s\n\n", ev.Name)
 				err = rc.Flush()

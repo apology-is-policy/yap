@@ -481,6 +481,15 @@ html:not(.js) .js-only { display: none !important; }
   border: 1px solid var(--structure);
   background: linear-gradient(135deg, var(--open) 50%, var(--amber) 50%);
 }
+.adot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border: 1px solid var(--structure);
+  background: transparent;
+}
+#alerts.on .adot { background: var(--amber); border-color: var(--amber); box-shadow: 0 0 6px var(--glow); }
+#alerts.denied .adot { background: var(--error); border-color: var(--error); }
 
 .chev { color: var(--dim); font-size: 11px; margin-left: -2px; }
 
@@ -1258,7 +1267,7 @@ body.solo .brand { margin-bottom: 14px; }
      the page, and the dot alone shows the stream. */
   .rail { padding: 0 6px 0 10px; }
   .brand { font-size: 0; gap: 0; margin-right: 8px; }
-  .rail .ctx, .rail .sep, .whoami, #theme .lbl, #live .lbl { display: none; }
+  .rail .ctx, .rail .sep, .whoami, #alerts .lbl, #theme .lbl, #live .lbl { display: none; }
   .status .sr { display: none; }
   .ph .topic { display: none; }
   .mb { padding-left: 0; }

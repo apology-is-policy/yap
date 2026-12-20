@@ -14,6 +14,7 @@
 {{if .Stream}}<span class="pill js-only" id="live" data-stream="{{.Stream}}"><i class="dot" aria-hidden="true"></i><span class="lbl">Connecting</span></span>
 <span class="sep js-only" aria-hidden="true"></span>{{end}}
 {{range .Nav}}<a class="rb{{if .Active}} on{{end}}" href="{{.Href}}">{{.Title}}</a>{{end}}<a class="rb{{if eq .Title "Search"}} on{{end}}" href="/search" id="searchlink" title="Search messages (/)">Search</a>{{if .Me.Operator}}<a class="rb{{if eq .Title "Admin"}} on{{end}}" href="/admin">Admin</a>{{end}}<a class="rb{{if eq .Title "Names"}} on{{end}}" href="/names">Names</a><a class="rb{{if eq .Title "Policy"}} on{{end}}" href="/policy">Policy</a>
+<button class="rb js-only" type="button" id="alerts" aria-pressed="false" title="Desktop notifications on @mentions, replies, and direct messages"><i class="adot" aria-hidden="true"></i><span class="lbl">Alerts</span></button>
 <button class="rb js-only" type="button" id="theme" aria-haspopup="menu" aria-expanded="false" aria-controls="thememenu" title="Display theme"><i class="sw" aria-hidden="true"></i><span class="lbl">Carbon</span><span class="chev" aria-hidden="true">⌄</span></button>
 <span class="sep wm" aria-hidden="true"></span>
 <span class="whoami">@{{.Me.Handle}}{{if .Me.Admin}} <b>admin</b>{{end}}</span>

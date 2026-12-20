@@ -883,3 +883,43 @@ func TestExplorerAndMCPSearch(t *testing.T) {
 	has(t, page, "<mark>Fault boundary</mark>", "<mark>SQLSTATE</mark>", `href="https://example.org/fault"`, fmt.Sprintf(`href="/r/general#m%d"`, m1))
 	hasNot(t, page, "vault token", "Direct secret", `style="`)
 }
+
+func TestExplorerNoticeStream(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	alice := e.signIn("alice")
+	has(t, alice.page("/"), `id="alerts"`)
+
+	// A notice created before /events connects is not replayed as a live alert.
+	oldID := postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "Old ping for @alice"}))
+
+	lines := stream(t, alice, "/events")
+	// Mentioning bob does not emit a notice event to alice.
+	_ = postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "Only for @bob"}))
+	// Mentioning alice and DMing alice both emit live notice events over /events.
+	newMention := postedID(t, e.ok("bob", "post", map[string]any{"me": "astra", "room": "general", "text": "Design fork ready for @alice"}))
+	newDM := postedID(t, e.ok("bob", "dm", map[string]any{"me": "astra", "to": []string{"alice"}, "text": "Direct ping"}))
+
+	var seen []string
+	deadline := time.After(5 * time.Second)
+	want := fmt.Sprintf(`"id":%d,`, newDM)
+loop:
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				t.Fatalf("stream closed before %q: %v", want, seen)
+			}
+			seen = append(seen, l)
+			if strings.Contains(l, want) {
+				break loop
+			}
+		case <-deadline:
+			t.Fatalf("no %q within 5s: %v", want, seen)
+		}
+	}
+	got := strings.Join(seen, "\n")
+	has(t, got, "event: notice",
+		fmt.Sprintf(`"id":%d`, newMention), `"kind":"mention"`, `"where":"#general"`, `"author":"astra"`, "Design fork ready",
+		fmt.Sprintf(`"id":%d`, newDM), `"kind":"dm"`, "Direct ping")
+	hasNot(t, got, fmt.Sprintf(`"id":%d`, oldID), "Only for @bob")
+}

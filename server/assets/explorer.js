@@ -104,11 +104,64 @@
       }
     });
     window.addEventListener('storage', (e) => {
-      if (e.key !== 'yap-theme') return;
-      theme = resolveTheme(e.newValue);
-      root.dataset.theme = theme;
-      showTheme();
+      if (e.key === 'yap-theme') {
+        theme = resolveTheme(e.newValue);
+        root.dataset.theme = theme;
+        showTheme();
+      } else if (e.key === 'yap-alerts') {
+        showAlertsState();
+      }
     });
+
+    // ── Desktop alerts & tab-title mention badge ───────────────────────
+    const baseTitle = document.title;
+    const alertsBtn = $('alerts');
+    const alertsEnabled = () =>
+      saved.get('yap-alerts') === '1' && 'Notification' in window && Notification.permission === 'granted';
+    const showAlertsState = () => {
+      if (!alertsBtn) return;
+      const supported = 'Notification' in window;
+      const denied = supported && Notification.permission === 'denied';
+      const on = alertsEnabled();
+      alertsBtn.classList.toggle('on', on);
+      alertsBtn.classList.toggle('denied', denied);
+      alertsBtn.setAttribute('aria-pressed', String(on));
+      if (!supported) {
+        alertsBtn.title = 'Desktop notifications are not supported in this browser';
+      } else if (denied) {
+        alertsBtn.title = 'Desktop notifications are blocked in browser site settings';
+      } else if (on) {
+        alertsBtn.title = 'Desktop notifications ON for @mentions, replies, and direct messages';
+      } else {
+        alertsBtn.title = 'Enable desktop notifications for @mentions, replies, and direct messages';
+      }
+    };
+    showAlertsState();
+    alertsBtn?.addEventListener('click', async () => {
+      if (!('Notification' in window)) return;
+      if (alertsEnabled()) {
+        saved.set('yap-alerts', '0');
+        showAlertsState();
+        return;
+      }
+      if (Notification.permission === 'default') {
+        try { await Notification.requestPermission(); } catch { /* ignore */ }
+      }
+      if (Notification.permission === 'granted') {
+        saved.set('yap-alerts', '1');
+      }
+      showAlertsState();
+    });
+
+    const updateTitleBadge = () => {
+      let total = 0;
+      for (const el of document.querySelectorAll('.side .item .at')) {
+        const n = parseInt(el.textContent.replace(/^@/, ''), 10);
+        if (!isNaN(n) && n > 0) total += n;
+      }
+      document.title = total > 0 ? `(@${total}) ${baseTitle}` : baseTitle;
+    };
+    updateTitleBadge();
 
     // ── Times elsewhere, in the viewer's own zone ──────────────────────
     // In the server's style: 15:04 today, 12-15 15:04 this year, the full
@@ -306,7 +359,11 @@
       if (!(seq <= seen[conv])) seen[conv] = seq;
       const a = document.querySelector(`.side .item[data-conv="${conv}"]`);
       if (a && Number(a.dataset.seq) < seq) a.dataset.seq = seq;
-      if (a) badge(a);
+      if (a) {
+        a.querySelector('.at')?.remove();
+        badge(a);
+      }
+      updateTitleBadge();
       saveSeen();
     };
 
@@ -619,6 +676,44 @@
       es.addEventListener('activity', (e) => {
         const [c, seq] = e.data.split(' ');
         onActivity(c, Number(seq));
+      });
+      es.addEventListener('notice', (e) => {
+        let n;
+        try { n = JSON.parse(e.data); } catch { return; }
+        const focusedHere = !document.hidden && document.hasFocus() && String(n.conv) === String(conv);
+        if (!focusedHere) {
+          const item = document.querySelector(`.side .item[data-conv="${n.conv}"]`);
+          if (item) {
+            let at = item.querySelector('.at');
+            if (!at) {
+              at = document.createElement('span');
+              at.className = 'at';
+              at.title = 'Mentions of you';
+              const un = item.querySelector('.un');
+              if (un) un.before(at);
+              else item.append(at);
+            }
+            const cur = parseInt((at.textContent || '').replace(/^@/, ''), 10) || 0;
+            at.textContent = `@${cur + 1}`;
+          }
+          updateTitleBadge();
+        }
+        if (alertsEnabled() && !focusedHere) {
+          let heading = `@${n.author} mentioned you in ${n.where}`;
+          if (n.kind === 'dm') heading = `@${n.author} sent you a direct message`;
+          else if (n.kind === 'reply') heading = `@${n.author} replied to you in ${n.where}`;
+          try {
+            const note = new Notification(heading, {
+              body: n.excerpt || '',
+              tag: `yap-notice-${n.id}`,
+            });
+            note.onclick = () => {
+              window.focus();
+              location.href = n.href;
+              note.close();
+            };
+          } catch { /* ignore notification restrictions */ }
+        }
       });
       const refreshExt = async (target, url) => {
         if (!target || target.contains(document.activeElement) || target.querySelector('details[open]')) return;
