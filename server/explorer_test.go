@@ -923,3 +923,46 @@ loop:
 		fmt.Sprintf(`"id":%d`, newDM), `"kind":"dm"`, "Direct ping")
 	hasNot(t, got, fmt.Sprintf(`"id":%d`, oldID), "Only for @bob")
 }
+
+func TestExplorerBacklogAndThreadStream(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	alice := e.signIn("alice")
+	ctx := t.Context()
+	c, err := e.st.RoomByName(ctx, "general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string, parent int64) int64 {
+		t.Helper()
+		m, err := e.st.Append(ctx, store.NewMessage{Conv: c.ID, Author: "bob", Person: "token:bob", Text: body, ReplyTo: parent, At: time.Now(),
+			Notices: []store.NoticeTarget{{Name: "alice", Kind: store.NoticeMention}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Message.ID
+	}
+	root := post("oldest target", 0)
+	if err := e.st.PinMessage(ctx, c.ID, root, "bob", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for range 201 {
+		post("unrelated old notice", 0)
+	}
+	path := fmt.Sprintf("/r/general/t/%d", root)
+	page := alice.page(path)
+	has(t, page, "@202", fmt.Sprintf("&amp;thread=%d", root))
+	hasNot(t, page, "unrelated old notice")
+	oldLink := fmt.Sprintf("/r/general?before=%d#m%d", root+1, root)
+	has(t, alice.page("/search?room=GENERAL&q=oldest"), oldLink, `value="general" selected`)
+	has(t, alice.page(oldLink), fmt.Sprintf(`id="m%d"`, root), "Latest messages")
+	lines := stream(t, alice, fmt.Sprintf("/events?c=%d&after=%d&thread=%d", c.ID, root, root))
+	post("outside thread", 0)
+	reply := post("new reply", root)
+	got := strings.Join(awaitLine(t, lines, fmt.Sprintf("id: %d", reply)), "\n")
+	hasNot(t, got, "event: message", "unrelated old notice", "oldest target")
+	has(t, got, "event: notice", "outside thread")
+	has(t, alice.page("/r/general"), oldLink)
+	if ns, err := e.st.PendingNotices(ctx, "alice", 1); err != nil || len(ns) != 0 {
+		t.Fatal("pending after reading conversation", ns, err)
+	}
+}

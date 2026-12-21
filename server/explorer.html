@@ -61,13 +61,14 @@
 {{if .Pins}}<details class="pinsbar" id="pinsbar" data-conv="{{.ConvID}}" open>
 <summary><span class="pindot" aria-hidden="true"></span><strong>{{len .Pins}} pinned {{if eq (len .Pins) 1}}message{{else}}messages{{end}}</strong><span class="t">handoffs &amp; decisions</span></summary>
 <div class="pinslist">{{range .Pins}}<div class="pincard">
-<div class="pinhd"><a class="who" href="#m{{.ID}}">@{{.Author}} · #{{.ID}}</a><span class="own">pinned by @{{.PinnedBy}}</span><time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time><span class="grow"></span>{{if $.CanPost}}<form method="post" action="{{$.PinURL}}"><input type="hidden" name="msg" value="{{.ID}}"><input type="hidden" name="pin" value="0"><button class="btn" type="submit">Unpin</button></form>{{end}}</div>
+<div class="pinhd"><a class="who" href="{{.Href}}">@{{.Author}} · #{{.ID}}</a><span class="own">pinned by @{{.PinnedBy}}</span><time datetime="{{.Full}}" title="{{.Full}}">{{.When}}</time><span class="grow"></span>{{if $.CanPost}}<form method="post" action="{{$.PinURL}}"><input type="hidden" name="msg" value="{{.ID}}"><input type="hidden" name="pin" value="0"><button class="btn" type="submit">Unpin</button></form>{{end}}</div>
 <div class="text md">{{.Text}}</div>
 </div>{{end}}</div>
 </details>{{end}}
 <div class="scroll" id="scroll">
+{{if not .Live}}<a class="older" href="{{.Href}}">Latest messages</a>{{end}}
 {{if .Older}}<a class="older" id="older" href="?before={{.Older}}">Earlier messages</a>{{end}}
-<div id="msgs" data-conv="{{.ConvID}}" data-last="{{.Last}}" data-older="{{.Older}}" data-seq="{{.Seq}}">{{range .Msgs}}{{template "msg" .}}{{end}}</div>
+<div id="msgs" data-conv="{{.ConvID}}" data-last="{{.Last}}" data-older="{{.Older}}"{{if not .Live}} data-historical="1"{{end}} data-seq="{{.Seq}}">{{range .Msgs}}{{template "msg" .}}{{end}}</div>
 {{if not .Msgs}}<p class="none" id="empty">No messages yet.</p>{{end}}
 </div>
 <button class="jump" id="jump" type="button" hidden>Latest</button>
@@ -105,7 +106,7 @@
 {{define "thread"}}{{template "head" .}}
 <section class="conv" id="convpane" data-href="{{.ConvHref}}">
 <div class="conv-main">
-<div class="ph"><a class="btn" href="{{.ConvHref}}">← {{.Label}}</a><h1>Thread #{{.RootID}}</h1><span class="tag">{{len .Msgs}} msg</span></div>
+<div class="ph"><a class="btn" href="{{.ConvHref}}">← {{.Label}}</a><h1>Thread #{{.RootID}}</h1><span class="tag" id="thread-count">{{len .Msgs}} msg</span></div>
 <div class="scroll" id="scroll">
 <div id="msgs" data-conv="{{.ConvID}}" data-last="{{.LastID}}" data-thread-root="{{.RootID}}">{{range .Msgs}}{{template "msg" .}}{{end}}</div>
 </div>

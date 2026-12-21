@@ -153,8 +153,10 @@
       showAlertsState();
     });
 
+    // A new DM can arrive before the conversation exists in this sidebar.
+    let unlistedNotices = 0;
     const updateTitleBadge = () => {
-      let total = 0;
+      let total = unlistedNotices;
       for (const el of document.querySelectorAll('.side .item .at')) {
         const n = parseInt(el.textContent.replace(/^@/, ''), 10);
         if (!isNaN(n) && n > 0) total += n;
@@ -234,7 +236,7 @@
     const conv = box?.dataset.conv;
     const jump = $('jump');
     let older = Number(box?.dataset.older) || 0; // the message before which to load; 0 when there is no more
-    let atLatest = true; // the page holds the newest message
+    let atLatest = box?.dataset.historical !== '1'; // the page holds the newest message
     let pending = 0; // new messages not yet shown
     let stick = false; // scroll to the next message, the viewer's own
 
@@ -353,7 +355,7 @@
 
     // The viewer has seen the conversation up to the newest message shown.
     const markSeen = () => {
-      if (!conv || document.hidden || !atLatest || !nearBottom()) return;
+      if (!conv || box.dataset.threadRoot || document.hidden || !atLatest || !nearBottom()) return;
       const last = [...msgs()].pop();
       const seq = Number(last?.dataset.seq) || Number(box.dataset.seq) || 0;
       if (!(seq <= seen[conv])) seen[conv] = seq;
@@ -370,7 +372,7 @@
     let loading = false;
     let hunt = 0; // pages loaded to find the message in the URL
     const loadOlder = async () => {
-      if (loading || !older || !conv) return;
+      if (loading || !older || !conv || box.dataset.threadRoot) return;
       loading = true;
       const a = olderLink();
       if (a) { a.textContent = 'Loading…'; a.classList.add('loading'); }
@@ -430,7 +432,9 @@
     // ── Split-pane Thread Drawer ───────────────────────────────────────
     const convPane = $('convpane');
     const drawer = $('tdrawer');
+    let drawerRequest = 0;
     const closeThread = () => {
+      drawerRequest++;
       if (!drawer) return;
       drawer.hidden = true;
       drawer.innerHTML = '';
@@ -445,7 +449,7 @@
       quotes(tmsgs);
       if (tscroll) tscroll.scrollTop = tscroll.scrollHeight;
       drawer.querySelector('.td-close')?.addEventListener('click', closeThread);
-      drawer.addEventListener('click', (e) => {
+      tmsgs.addEventListener('click', (e) => {
         const qm = e.target.closest('.qmore');
         if (qm) {
           const open = qm.closest('.quote').classList.toggle('open');
@@ -453,7 +457,7 @@
           qm.textContent = open ? 'Less' : '…';
           return;
         }
-        const rp = e.target.closest('.rp');
+        const rp = e.target.closest('[data-reply]');
         if (rp && tform) {
           const rt = tform.querySelector('input[name=reply_to]');
           const lbl = tform.querySelector('.tlbl');
@@ -510,15 +514,18 @@
     };
     const openThread = async (href) => {
       if (!drawer) { location.href = href; return; }
+      const request = ++drawerRequest;
       try {
         const r = await fetch(href, { headers: { 'X-Yap-Fragment': '1' }, credentials: 'same-origin' });
+        const html = await r.text();
+        if (request !== drawerRequest) return;
         if (!r.ok) { location.href = href; return; }
-        drawer.innerHTML = await r.text();
+        drawer.innerHTML = html;
         drawer.hidden = false;
         convPane?.classList.add('has-thread');
         wireDrawer();
       } catch {
-        location.href = href;
+        if (request === drawerRequest) location.href = href;
       }
     };
     document.addEventListener('keydown', (e) => {
@@ -557,6 +564,7 @@
         const clone = m.cloneNode(true);
         clone.id = `tm${id}`;
         clone.querySelector('.mh .thref')?.remove();
+        clone.querySelector('.pinf')?.remove();
         tmsgs.append(clone);
         localizeMsgTimes(tmsgs);
         quotes(tmsgs);
@@ -567,7 +575,7 @@
           const rt = tform.querySelector('input[name=reply_to]');
           const prevDef = rt.dataset.default;
           rt.dataset.default = id;
-          if (!rt.value || rt.value === prevDef) {
+          if ((!rt.value || rt.value === prevDef) && !tform.querySelector('textarea').value) {
             rt.value = id;
             const lbl = tform.querySelector('.tlbl');
             if (lbl) lbl.textContent = `Replying in thread #${rootId} (↩ #${id})`;
@@ -595,9 +603,17 @@
       const wasNear = nearBottom();
       keep(() => {
         box.append(m);
+        if (box.dataset.threadRoot) {
+          $('thread-count').textContent = `${msgs().length} msg`;
+          const rt = form?.querySelector('input[name=reply_to]');
+          if (rt) {
+            if (rt.value === rt.dataset.default && !form.querySelector('textarea').value) rt.value = m.dataset.id;
+            rt.dataset.default = m.dataset.id;
+          }
+        }
         // Too many: drop the oldest, which can be loaded again.
         const all = msgs();
-        if (all.length > CAP && (wasNear || stick)) {
+        if (!box.dataset.threadRoot && all.length > CAP && (wasNear || stick)) {
           for (let i = 0; i < all.length - CAP; i++) all[i].remove();
           older = Number(box.querySelector('.msg')?.dataset.id) || 0;
           showOlder();
@@ -680,7 +696,8 @@
       es.addEventListener('notice', (e) => {
         let n;
         try { n = JSON.parse(e.data); } catch { return; }
-        const focusedHere = !document.hidden && document.hasFocus() && String(n.conv) === String(conv);
+        const focusedHere = !document.hidden && document.hasFocus() && atLatest &&
+          String(n.conv) === conv && (!box.dataset.threadRoot || String(n.root) === box.dataset.threadRoot);
         if (!focusedHere) {
           const item = document.querySelector(`.side .item[data-conv="${n.conv}"]`);
           if (item) {
@@ -695,6 +712,8 @@
             }
             const cur = parseInt((at.textContent || '').replace(/^@/, ''), 10) || 0;
             at.textContent = `@${cur + 1}`;
+          } else {
+            unlistedNotices++;
           }
           updateTitleBadge();
         }
@@ -762,7 +781,7 @@
         if (e.key === 'Escape') clearReply();
       });
       box?.addEventListener('click', (e) => {
-        const b = e.target.closest('.rp');
+        const b = e.target.closest('[data-reply]');
         if (!b) return;
         rt.value = b.dataset.reply;
         rep.querySelector('.lbl').textContent = `Replying to ${b.dataset.reply} · @${b.dataset.author}`;

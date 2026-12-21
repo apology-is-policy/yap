@@ -1185,6 +1185,20 @@ func testRaces(t *testing.T, a, b store.Store) {
 		t.Fatalf("%d members, want %d", len(ms), rounds)
 	}
 
+	// Two replicas compete for the last available pin slot.
+	for i := range store.MaxPins - 1 {
+		m := post(t, a, rm.ID, "pa", fmt.Sprint("pin", i), t0)
+		ok(t, a.PinMessage(c, rm.ID, m.Message.ID, "pa", t0))
+	}
+	first := post(t, a, rm.ID, "pa", "first candidate", t0)
+	second := post(t, b, rm.ID, "pb", "second candidate", t0)
+	left, right := race(
+		func() error { return a.PinMessage(c, rm.ID, first.Message.ID, "pa", t0) },
+		func() error { return b.PinMessage(c, rm.ID, second.Message.ID, "pb", t0) })
+	if !oneWins(left, right, store.ErrTooManyPins) || len(must(b.PinnedMessages(c, rm.ID))) != store.MaxPins {
+		t.Fatalf("last pin slot: %v and %v", left, right)
+	}
+
 	// Two replicas sync the same standing rooms as they start.
 	standing := []store.Conversation{{Name: "std-1"}, {Name: "std-2", Private: true, Members: []string{"group:x"}}}
 	ea, eb := race(
@@ -1497,6 +1511,9 @@ func testThreads(t *testing.T, s store.Store) {
 			t.Fatalf("Thread(%d) = %+v", ask, th)
 		}
 	}
+	if got := must(s.ThreadReplies(c, r1.ID, root.ID, rep1.ID, 1)); len(got) != 1 || got[0].ID != rep2.ID {
+		t.Fatalf("reply page: %+v", got)
+	}
 	single := must(s.Thread(c, r1.ID, standalone.ID))
 	if len(single) != 1 || single[0].ID != standalone.ID {
 		t.Fatalf("Thread(standalone) = %+v", single)
@@ -1534,7 +1551,7 @@ func testPins(t *testing.T, s store.Store) {
 	if len(pins) != 2 || pins[0].ID != msgs[0].ID || pins[0].PinnedBy != "gemini" || pins[1].ID != msgs[2].ID || pins[1].PinnedBy != "astra" {
 		t.Fatalf("PinnedMessages = %+v", pins)
 	}
-	if _, err := fmt.Sprint(pins), s.PinMessage(c, r1.ID, other.ID, "astra", t0); !errors.Is(err, store.ErrNotFound) {
+	if err := s.PinMessage(c, r1.ID, other.ID, "astra", t0); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("cross-conv PinMessage: %v", err)
 	}
 	if err := s.PinMessage(c, r1.ID, 999999, "astra", t0); !errors.Is(err, store.ErrNotFound) {

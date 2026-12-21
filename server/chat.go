@@ -787,7 +787,10 @@ func (s *Server) rooms(ctx context.Context, c *caller, me string) (string, error
 	for _, f := range fs {
 		follows[f.Conv] = f
 	}
-	pinCounts, _ := st.PinCounts(ctx)
+	pinCounts, err := st.PinCounts(ctx)
+	if err != nil {
+		return "", err
+	}
 	describe := func(conv store.Conversation) string {
 		var tags []string
 		if f, ok := follows[conv.ID]; ok {

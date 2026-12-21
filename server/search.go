@@ -202,6 +202,7 @@ func (s *Server) xSearch(w http.ResponseWriter, r *http.Request, v *viewer) {
 		visibleConvs = append(visibleConvs, rm.ID)
 		if roomParam != "" && strings.EqualFold(rm.Name, roomParam) {
 			targetRoomID = rm.ID
+			roomParam = rm.Name
 		}
 	}
 	ds, err := s.cfg.Store.DirectConversationsOf(ctx, v.person.ID)
@@ -278,7 +279,7 @@ func (s *Server) xSearch(w http.ResponseWriter, r *http.Request, v *viewer) {
 		}
 		p.Hits = append(p.Hits, searchHit{
 			Where:      label(conv),
-			Href:       fmt.Sprintf("%s#m%d", chref, m.ID),
+			Href:       messageHref(conv, m),
 			ThreadHref: thref,
 			Msg:        vm,
 		})

@@ -405,7 +405,9 @@ html:not(.js) .js-only { display: none !important; }
   text-transform: uppercase;
   white-space: nowrap;
   user-select: none;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
 .rail form { margin: 0; display: flex; }

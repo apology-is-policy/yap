@@ -220,16 +220,9 @@ func (s *Server) page(r *http.Request, v *viewer, title, where string, active in
 			b.Nav = append(b.Nav, navItem{Title: t, Href: "/x/" + ext.Name(), Active: title == t})
 		}
 	}
-	ns, err := st.PendingNotices(ctx, v.Handle, 200)
+	mentions, _, err := st.NoticeCounts(ctx, v.Handle)
 	if err != nil {
 		return b, err
-	}
-	mentions := map[int64]int{}
-	for _, n := range ns {
-		// The open conversation's notices are seen with this page.
-		if n.Conv != active {
-			mentions[n.Conv]++
-		}
 	}
 	item := func(c store.Conversation, t []string) sideItem {
 		it := sideItem{Href: convHref(c), Label: label(c), Topic: c.Topic, Conv: c.ID, Seq: c.LastSeq, Tags: t,
@@ -632,7 +625,7 @@ func (s *Server) xHome(w http.ResponseWriter, r *http.Request, v *viewer) {
 			continue
 		}
 		data.Notices = append(data.Notices, noticeView{Kind: kindLabel(n.Kind), Where: label(conv),
-			Href: convHref(conv) + "#m" + strconv.FormatInt(n.ID, 10), Author: n.Author, When: s.when(n.At), Full: stamp(n.At), Excerpt: excerpt(n.Text, 120)})
+			Href: messageHref(conv, n.Message), Author: n.Author, When: s.when(n.At), Full: stamp(n.At), Excerpt: excerpt(n.Text, 120)})
 	}
 	s.render(w, "home", data)
 }
@@ -662,7 +655,18 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 	s.problem(w, http.StatusServiceUnavailable, "Yap could not show this page because of a storage problem. Try again shortly.")
 }
 
+// messageHref puts old targets in the first server-rendered page, even
+// without JavaScript. Keep recent targets on the live conversation.
+func messageHref(c store.Conversation, m store.Message) string {
+	href := convHref(c)
+	if c.LastSeq-m.Seq >= 100 {
+		href += "?before=" + strconv.FormatInt(m.ID+1, 10)
+	}
+	return href + "#m" + strconv.FormatInt(m.ID, 10)
+}
+
 type pinView struct {
+	Href             string
 	ID               int64
 	Author, PinnedBy string
 	When, Full       string
@@ -722,6 +726,14 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 		s.fail(w, err)
 		return
 	}
+	// Only the latest conversation page marks notices seen. Stop at
+	// the last message actually read, even if a newer one arrives.
+	if before == 0 && len(msgs) != 0 {
+		if err := s.ackThrough(ctx, v.Handle, c.ID, msgs[len(msgs)-1].ID); err != nil {
+			s.fail(w, err)
+			return
+		}
+	}
 	b, err := s.page(r, v, label(c), label(c), c.ID)
 	if err != nil {
 		s.fail(w, err)
@@ -739,7 +751,7 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 	for _, pm := range rawPins {
 		pinnedSet[pm.ID] = true
 		p.Pins = append(p.Pins, pinView{
-			ID: pm.ID, Author: pm.Author, PinnedBy: pm.PinnedBy,
+			ID: pm.ID, Href: messageHref(c, pm.Message), Author: pm.Author, PinnedBy: pm.PinnedBy,
 			When: s.when(pm.At), Full: stamp(pm.At), Text: rich(pm.Text, v.Handle),
 		})
 	}
@@ -764,19 +776,35 @@ func (s *Server) showConv(w http.ResponseWriter, r *http.Request, v *viewer, c s
 		p.Last = 0
 	}
 	p.CanManage = c.Kind == store.Room && !c.Standing && (c.CreatedBy == v.person.ID || v.Admin)
-	// The viewer has now seen the notices here.
-	if ns, err := st.PendingNotices(ctx, v.Handle, 200); err == nil {
+	s.render(w, "conv", p)
+}
+
+func (s *Server) ackThrough(ctx context.Context, name string, conv, last int64) error {
+	var after int64
+	for after < last {
+		ns, err := s.cfg.Store.PendingNoticesAfter(ctx, name, conv, after, 100)
+		if err != nil {
+			return err
+		}
 		var ids []int64
 		for _, n := range ns {
-			if n.Conv == c.ID {
-				ids = append(ids, n.ID)
+			if n.ID > last {
+				break
 			}
+			ids = append(ids, n.ID)
+			after = n.ID
 		}
-		if len(ids) > 0 {
-			st.Ack(ctx, v.Handle, ids, nil)
+		if len(ids) == 0 {
+			break
+		}
+		if err := s.cfg.Store.Ack(ctx, name, ids, nil); err != nil {
+			return err
+		}
+		if len(ids) < 100 {
+			break
 		}
 	}
-	s.render(w, "conv", p)
+	return nil
 }
 
 // roomFor finds a room the viewer may see.
@@ -916,7 +944,7 @@ func (s *Server) showThread(w http.ResponseWriter, r *http.Request, v *viewer, c
 		s.fail(w, err)
 		return
 	}
-	b.Stream = fmt.Sprintf("/events?c=%d&after=%d", c.ID, lastID)
+	b.Stream = fmt.Sprintf("/events?c=%d&after=%d&thread=%d", c.ID, lastID, rootID)
 	p := threadPage{
 		base: b, Label: label(c), ConvHref: href, ThreadURL: threadURL, PostURL: href + "/post",
 		ConvID: c.ID, RootID: rootID, LastID: lastID, DefaultRT: lastID,
@@ -1177,15 +1205,11 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	}
 	events, cancel := s.events.Subscribe()
 	defer cancel()
-	seenNotices := map[int64]bool{}
-	var lastNotice int64
-	if ns, err := s.cfg.Store.PendingNotices(ctx, v.Handle, 200); err == nil {
-		for _, n := range ns {
-			seenNotices[n.ID] = true
-			if n.ID > lastNotice {
-				lastNotice = n.ID
-			}
-		}
+	thread, _ := strconv.ParseInt(r.URL.Query().Get("thread"), 10, 64)
+	_, lastNotice, err := s.cfg.Store.NoticeCounts(ctx, v.Handle)
+	if err != nil {
+		s.streamError(w, err)
+		return
 	}
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -1194,7 +1218,7 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, ": yap\n\n")
 	mv := s.msgViews(v)
-	if c.ID != 0 {
+	if c.ID != 0 && thread == 0 {
 		mv.convHref = convHref(c)
 		if canPost, _, err := s.canWriteConv(ctx, v, c); err == nil && canPost {
 			mv.pinURL = mv.convHref + "/pin"
@@ -1202,7 +1226,13 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	}
 	send := func() error {
 		for c.ID != 0 {
-			msgs, err := s.cfg.Store.Messages(ctx, c.ID, after, 0, 100, false)
+			var msgs []store.Message
+			var err error
+			if thread != 0 {
+				msgs, err = s.cfg.Store.ThreadReplies(ctx, c.ID, thread, after, 100)
+			} else {
+				msgs, err = s.cfg.Store.Messages(ctx, c.ID, after, 0, 100, false)
+			}
 			if err != nil {
 				return err
 			}
@@ -1243,6 +1273,7 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 		return rc.Flush()
 	}
 	type noticePayload struct {
+		Root    int64  `json:"root"`
 		ID      int64  `json:"id"`
 		Conv    int64  `json:"conv"`
 		Kind    string `json:"kind"`
@@ -1252,42 +1283,36 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 		Excerpt string `json:"excerpt"`
 	}
 	sendNotices := func() error {
-		ns, err := s.cfg.Store.PendingNotices(ctx, v.Handle, 200)
-		if err != nil {
-			return err
-		}
-		sent := false
-		for _, n := range ns {
-			if seenNotices[n.ID] || n.ID <= lastNotice {
-				continue
+		for {
+			ns, err := s.cfg.Store.PendingNoticesAfter(ctx, v.Handle, 0, lastNotice, 100)
+			if err != nil {
+				return err
 			}
-			seenNotices[n.ID] = true
-			if n.ID > lastNotice {
+			for _, n := range ns {
 				lastNotice = n.ID
+				nc, err := s.visible(ctx, v, n.Conv)
+				if err != nil {
+					continue
+				}
+				b, err := json.Marshal(noticePayload{
+					Root:    n.ThreadRoot,
+					ID:      n.ID,
+					Conv:    n.Conv,
+					Kind:    kindLabel(n.Kind),
+					Where:   label(nc),
+					Href:    fmt.Sprintf("%s#m%d", convHref(nc), n.ID),
+					Author:  n.Author,
+					Excerpt: excerpt(n.Text, 140),
+				})
+				if err != nil {
+					continue
+				}
+				fmt.Fprintf(w, "event: notice\ndata: %s\n\n", b)
 			}
-			nc, err := s.visible(ctx, v, n.Conv)
-			if err != nil {
-				continue
+			if len(ns) < 100 {
+				return rc.Flush()
 			}
-			b, err := json.Marshal(noticePayload{
-				ID:      n.ID,
-				Conv:    n.Conv,
-				Kind:    kindLabel(n.Kind),
-				Where:   label(nc),
-				Href:    fmt.Sprintf("%s#m%d", convHref(nc), n.ID),
-				Author:  n.Author,
-				Excerpt: excerpt(n.Text, 140),
-			})
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(w, "event: notice\ndata: %s\n\n", b)
-			sent = true
 		}
-		if sent {
-			return rc.Flush()
-		}
-		return nil
 	}
 	if send() != nil {
 		return

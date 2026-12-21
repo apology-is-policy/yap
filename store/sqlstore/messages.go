@@ -239,13 +239,20 @@ func (s *Store) Thread(ctx context.Context, conv, msgID int64) ([]store.Message,
 	if err != nil {
 		return nil, notFound(err)
 	}
-	replies, err := s.msgs(ctx, s, "SELECT "+msgCols+` FROM message_threads mt
-		JOIN messages m ON m.id = mt.msg AND m.conv = mt.conv
-		WHERE mt.conv = ? AND mt.root = ? ORDER BY mt.msg`, conv, root.ID)
+	replies, err := s.msgs(ctx, s, selectReplies+" ORDER BY mt.msg", conv, root.ID)
 	if err != nil {
 		return nil, err
 	}
 	return append([]store.Message{root}, replies...), nil
+}
+
+const selectReplies = "SELECT " + msgCols + ` FROM message_threads mt
+	JOIN messages m ON m.id = mt.msg AND m.conv = mt.conv
+	WHERE mt.conv = ? AND mt.root = ?`
+
+// ThreadReplies implements store.Store.
+func (s *Store) ThreadReplies(ctx context.Context, conv, root, afterID int64, limit int) ([]store.Message, error) {
+	return s.msgs(ctx, s, selectReplies+" AND mt.msg > ? ORDER BY mt.msg LIMIT ?", conv, root, afterID, limit)
 }
 
 // ThreadCounts implements store.Store.
@@ -430,10 +437,42 @@ func (s *Store) PinCounts(ctx context.Context) (map[int64]int, error) {
 	return counts, rows.Err()
 }
 
+// NoticeCounts implements store.Store. No message bodies are loaded.
+func (s *Store) NoticeCounts(ctx context.Context, name string) (map[int64]int, int64, error) {
+	rows, err := s.query(ctx, "SELECT conv, count(*), max(msg) FROM notices WHERE name = ? AND acked = 0 GROUP BY conv", name)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	counts := make(map[int64]int)
+	var last int64
+	for rows.Next() {
+		var conv, id int64
+		var n int
+		if err := rows.Scan(&conv, &n, &id); err != nil {
+			return nil, 0, err
+		}
+		counts[conv] = n
+		last = max(last, id)
+	}
+	return counts, last, rows.Err()
+}
+
 // PendingNotices implements store.Store.
 func (s *Store) PendingNotices(ctx context.Context, name string, limit int) ([]store.NoticeMessage, error) {
-	rows, err := s.query(ctx, "SELECT "+msgCols+`, n.kind FROM notices n JOIN messages m ON m.id = n.msg`+threadJoin+`
-		WHERE n.name = ? AND n.acked = 0 ORDER BY n.msg LIMIT ?`, name, limit)
+	return s.PendingNoticesAfter(ctx, name, 0, 0, limit)
+}
+
+// PendingNoticesAfter implements store.Store.
+func (s *Store) PendingNoticesAfter(ctx context.Context, name string, conv, afterID int64, limit int) ([]store.NoticeMessage, error) {
+	q := "SELECT " + msgCols + `, n.kind FROM notices n JOIN messages m ON m.id = n.msg` + threadJoin + `
+		WHERE n.name = ? AND n.acked = 0 AND n.msg > ?`
+	args := []any{name, afterID}
+	if conv != 0 {
+		q += " AND n.conv = ?"
+		args = append(args, conv)
+	}
+	rows, err := s.query(ctx, q+" ORDER BY n.msg LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

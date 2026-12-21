@@ -353,6 +353,9 @@ type Store interface {
 	// msgID within conv, in increasing sequence order, or ErrNotFound if msgID
 	// is not in conv.
 	Thread(ctx context.Context, conv, msgID int64) ([]Message, error)
+	// ThreadReplies returns up to limit replies to root in conv after afterID,
+	// in increasing sequence order. The root itself is excluded.
+	ThreadReplies(ctx context.Context, conv, root, afterID int64, limit int) ([]Message, error)
 	// ThreadCounts returns how many replies belong to each root message ID in
 	// roots within conv.
 	ThreadCounts(ctx context.Context, conv int64, roots []int64) (map[int64]int, error)
@@ -371,6 +374,12 @@ type Store interface {
 	// PinCounts returns how many pinned messages each conversation holds.
 	PinCounts(ctx context.Context) (map[int64]int, error)
 
+	// NoticeCounts returns pending counts by conversation and the highest
+	// pending message ID (zero if there are none).
+	NoticeCounts(ctx context.Context, name string) (map[int64]int, int64, error)
+	// PendingNoticesAfter returns pending notices with message ID > afterID,
+	// lowest ID first. A zero conv includes all conversations.
+	PendingNoticesAfter(ctx context.Context, name string, conv, afterID int64, limit int) ([]NoticeMessage, error)
 	// PendingNotices returns a name's unacknowledged notices, oldest first.
 	PendingNotices(ctx context.Context, name string, limit int) ([]NoticeMessage, error)
 	// Unread returns messages of conv after afterSeq, oldest first, leaving
