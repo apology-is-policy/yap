@@ -116,10 +116,11 @@ func SQLite() Dialect {
 
 // Store is a store.Store backed by SQL.
 type Store struct {
-	db     *sql.DB
-	d      Dialect
-	events *notifier
-	log    *slog.Logger
+	db         *sql.DB
+	d          Dialect
+	events     *notifier
+	log        *slog.Logger
+	appendTurn chan struct{}
 	// testHook, if set, runs before every COMMIT; its error stands for
 	// what COMMIT returns.
 	testHook func(t *txn) error
@@ -187,7 +188,7 @@ func New(ctx context.Context, db *sql.DB, d Dialect, log *slog.Logger) (*Store, 
 	if d.PollInterval <= 0 {
 		d.PollInterval = 200 * time.Millisecond
 	}
-	s := &Store{db: db, d: d, log: log}
+	s := &Store{db: db, d: d, log: log, appendTurn: make(chan struct{}, 1)}
 	s.events = newNotifier(s)
 	// Processes that start together on a new database get in each other's
 	// way, even before the first transaction: while SQLite switches the file

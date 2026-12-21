@@ -17,6 +17,20 @@ import (
 // errLost stands for a database's "this transaction lost a conflict".
 var errLost = errors.New("lost a conflict")
 
+func TestAppendQueueCancellation(t *testing.T) {
+	s := retrying(t)
+	s.appendTurn <- struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Append(ctx, store.NewMessage{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting append: %v", err)
+	}
+	<-s.appendTurn
+	if _, err := s.Append(t.Context(), store.NewMessage{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("next append: %v", err)
+	}
+}
+
 func retrying(t *testing.T) *Store {
 	t.Helper()
 	db, err := OpenSQLite(filepath.Join(t.TempDir(), "yap.db"))

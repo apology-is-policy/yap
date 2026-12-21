@@ -48,6 +48,15 @@ var errDuplicate = errors.New("duplicate")
 
 // Append implements store.Store.
 func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended, error) {
+	// Every append writes the same message ID counter. Queue local writers
+	// before they take a database snapshot, so a busy writer cannot exhaust
+	// another's retries. Transactions still order writes across replicas.
+	select {
+	case s.appendTurn <- struct{}{}:
+		defer func() { <-s.appendTurn }()
+	case <-ctx.Done():
+		return store.Appended{}, ctx.Err()
+	}
 	// One notice per name: the first target wins.
 	var targets []store.NoticeTarget
 	seen := map[string]bool{}
