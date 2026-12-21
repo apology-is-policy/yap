@@ -941,7 +941,7 @@ func TestExplorerBacklogAndThreadStream(t *testing.T) {
 		}
 		return m.Message.ID
 	}
-	root := post("oldest target", 0)
+	root := post("oldest target · İstanbul Český test", 0)
 	if err := e.st.PinMessage(ctx, c.ID, root, "bob", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -954,6 +954,7 @@ func TestExplorerBacklogAndThreadStream(t *testing.T) {
 	hasNot(t, page, "unrelated old notice")
 	oldLink := fmt.Sprintf("/r/general?before=%d#m%d", root+1, root)
 	has(t, alice.page("/search?room=GENERAL&q=oldest"), oldLink, `value="general" selected`)
+	has(t, alice.page("/search?q=čESKÝ+test"), "İstanbul <mark>Český</mark> <mark>test</mark>")
 	has(t, alice.page(oldLink), fmt.Sprintf(`id="m%d"`, root), "Latest messages")
 	lines := stream(t, alice, fmt.Sprintf("/events?c=%d&after=%d&thread=%d", c.ID, root, root))
 	post("outside thread", 0)

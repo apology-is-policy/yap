@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/apology-is-policy/yap/internal/name"
 	"github.com/apology-is-policy/yap/store"
@@ -347,33 +348,33 @@ func highlightHTML(src template.HTML, terms []string) template.HTML {
 }
 
 func writeHighlightedText(out *strings.Builder, plain string, lows []string) {
-	lowPlain := strings.ToLower(plain)
-	i := 0
-	for i < len(plain) {
-		bestPos := -1
-		bestLen := 0
+	// Lowercasing preserves rune counts but may change byte lengths.
+	// Consume the same number of original runes as each matched segment.
+	low := strings.ToLower(plain)
+	consume := func(n int) string {
+		end := 0
+		for range low[:n] {
+			_, size := utf8.DecodeRuneInString(plain[end:])
+			end += size
+		}
+		part := plain[:end]
+		plain, low = plain[end:], low[n:]
+		return part
+	}
+	for len(low) != 0 {
+		pos, size := -1, 0
 		for _, term := range lows {
-			if pos := strings.Index(lowPlain[i:], term); pos >= 0 {
-				abs := i + pos
-				// Guard: only highlight when slice boundaries match between plain and lowPlain.
-				if abs+len(term) <= len(plain) && strings.EqualFold(plain[abs:abs+len(term)], term) {
-					if bestPos < 0 || abs < bestPos || (abs == bestPos && len(term) > bestLen) {
-						bestPos = abs
-						bestLen = len(term)
-					}
-				}
+			if i := strings.Index(low, term); i >= 0 && (pos < 0 || i < pos) {
+				pos, size = i, len(term)
 			}
 		}
-		if bestPos < 0 {
-			out.WriteString(html.EscapeString(plain[i:]))
-			break
+		if pos < 0 {
+			out.WriteString(html.EscapeString(plain))
+			return
 		}
-		if bestPos > i {
-			out.WriteString(html.EscapeString(plain[i:bestPos]))
-		}
+		out.WriteString(html.EscapeString(consume(pos)))
 		out.WriteString("<mark>")
-		out.WriteString(html.EscapeString(plain[bestPos : bestPos+bestLen]))
+		out.WriteString(html.EscapeString(consume(size)))
 		out.WriteString("</mark>")
-		i = bestPos + bestLen
 	}
 }

@@ -1603,6 +1603,12 @@ func testSearch(t *testing.T, s store.Store) {
 		t.Fatalf("SearchMessages(ext_state) = %+v", under)
 	}
 
+	unicodeHit := post(t, s, r1.ID, "astra", "Český přehled", t0).Message
+	post(t, s, r1.ID, "astra", "newer text", t0)
+	if got := must(s.SearchMessages(c, store.Search{Convs: []int64{r1.ID}, Terms: []string{"čESKÝ", "PŘEHLED"}, Limit: 1})); len(got) != 1 || got[0].ID != unicodeHit.ID {
+		t.Fatalf("unicode search = %+v", got)
+	}
+
 	// BeforeID cursor pagination and empty Convs guard.
 	older := must(s.SearchMessages(c, store.Search{Convs: []int64{r1.ID}, Terms: []string{"100%"}, BeforeID: m3.ID, Limit: 10}))
 	if len(older) != 1 || older[0].ID != m2.ID {

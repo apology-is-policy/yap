@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/apology-is-policy/yap/store"
 )
@@ -300,6 +301,19 @@ func (s *Store) SearchMessages(ctx context.Context, sq store.Search) ([]store.Me
 	if len(sq.Convs) == 0 || sq.Limit <= 0 {
 		return nil, nil
 	}
+	// SQLite's LOWER only handles ASCII. Keep the SQL prefilter for
+	// ordinary words and symbols, and compare Unicode terms in Go.
+	var ascii, unicode []string
+	for _, term := range sq.Terms {
+		if term == "" {
+			continue
+		}
+		if utf8.RuneCountInString(term) == len(term) {
+			ascii = append(ascii, "%"+likeEscaper.Replace(strings.ToLower(term))+"%")
+		} else {
+			unicode = append(unicode, strings.ToLower(term))
+		}
+	}
 	var all []store.Message
 	for rest := sq.Convs; len(rest) > 0; {
 		chunk := rest[:min(len(rest), 200)]
@@ -311,29 +325,52 @@ func (s *Store) SearchMessages(ctx context.Context, sq store.Search) ([]store.Me
 		for _, cid := range chunk {
 			args = append(args, cid)
 		}
-		if sq.BeforeID > 0 {
-			b.WriteString(" AND m.id < ?")
-			args = append(args, sq.BeforeID)
-		}
 		if sq.Author != "" {
 			b.WriteString(" AND m.author = ?")
 			args = append(args, sq.Author)
 		}
-		for _, term := range sq.Terms {
-			if term == "" {
-				continue
-			}
+		for _, pattern := range ascii {
 			b.WriteString(" AND LOWER(m.body) LIKE ? ESCAPE '!'")
-			args = append(args, "%"+likeEscaper.Replace(strings.ToLower(term))+"%")
+			args = append(args, pattern)
 		}
-		b.WriteString(" ORDER BY m.id DESC LIMIT ?")
-		args = append(args, sq.Limit)
-
-		got, err := s.msgs(ctx, s, b.String(), args...)
-		if err != nil {
-			return nil, err
+		// Apply the requested limit to matches, never to the first
+		// batch of candidates. Cursor pages bound memory for long bodies.
+		before, remaining := sq.BeforeID, sq.Limit
+		for remaining > 0 {
+			query, params := b.String(), args
+			if before > 0 {
+				query += " AND m.id < ?"
+				params = append(params, before)
+			}
+			batch := remaining
+			if len(unicode) != 0 {
+				batch = 100
+			}
+			got, err := s.msgs(ctx, s, query+" ORDER BY m.id DESC LIMIT ?", append(params, batch)...)
+			if err != nil {
+				return nil, err
+			}
+		next:
+			for _, m := range got {
+				if len(unicode) > 0 {
+					text := strings.ToLower(m.Text)
+					for _, term := range unicode {
+						if !strings.Contains(text, term) {
+							continue next
+						}
+					}
+				}
+				all = append(all, m)
+				remaining--
+				if remaining == 0 {
+					break
+				}
+			}
+			if len(got) < batch {
+				break
+			}
+			before = got[len(got)-1].ID
 		}
-		all = append(all, got...)
 	}
 	if len(sq.Convs) > 200 && len(all) > 1 {
 		slices.SortFunc(all, func(a, b store.Message) int {
