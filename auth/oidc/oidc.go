@@ -1,5 +1,5 @@
-// Package oidc is an identity provider for bearer JWTs from an OpenID Connect
-// issuer, such as its access tokens. It checks each token against the
+// Package oidc supports browser sign-in and bearer JWTs from an OpenID
+// Connect issuer. It checks each token against the
 // issuer's published keys (JWKS), offline once it has them, and then its
 // issuer, expiry and, when one is set, its audience. It uses only the
 // standard library.
@@ -13,6 +13,12 @@
 //	YAP_OIDC_ID_CLAIM      the claim with a stable, never reused key: sub
 //	YAP_OIDC_USER_CLAIM    the claim with the username: preferred_username
 //	YAP_OIDC_GROUPS_CLAIM  the claim with the groups: groups
+//
+//	YAP_OIDC_CLIENT_ID     enable browser sign-in with this client
+//	YAP_OIDC_CLIENT_SECRET optional secret for client_secret_basic
+//	YAP_OIDC_SCOPES        space-separated scopes (default openid profile)
+//	YAP_OIDC_COOKIE_SECRET shared secret for browser cookies, at least 32 bytes
+//	YAP_URL                public origin for the registered callback
 //
 // A claim can also be a dotted path into nested objects, such as
 // realm_access.roles. Every identity counts as a person.
@@ -58,7 +64,15 @@ type Config struct {
 	// The claims that give the identity, by default sub, preferred_username,
 	// name and groups.
 	IDClaim, UserClaim, NameClaim, GroupsClaim string
-	// Client fetches the keys. By default it times out after 10 seconds.
+	// ClientID enables browser sign-in. PublicURL is Yap's external origin.
+	// Use a different Audience for API tokens. Leave ClientSecret empty
+	// for a public client. CookieSecret must contain at least 32 random bytes.
+	ClientID, ClientSecret, PublicURL, CookieSecret string
+	Scopes                                          []string
+	// Resolve optionally maps a verified ID token and its claims to a
+	// directory identity once at sign-in. It does not handle API tokens.
+	Resolve func(ctx context.Context, rawToken string, claims map[string]any) (auth.Identity, error)
+	// Client contacts the issuer. By default it times out after 10 seconds.
 	Client *http.Client
 }
 
@@ -75,10 +89,13 @@ const (
 	maxToken = 64 << 10
 )
 
-// Provider checks bearer JWTs.
+// Provider checks bearer JWTs and optional browser sessions.
 type Provider struct {
-	cfg Config
-	now func() time.Time
+	cfg         Config
+	now         func() time.Time
+	login       *browserLogin
+	discovering sync.Mutex
+	doc         *discovery
 
 	fetching sync.Mutex // held while the keys are fetched
 	mu       sync.Mutex // guards the fields below
@@ -91,13 +108,23 @@ type Provider struct {
 
 // FromEnv reads the settings from YAP_OIDC_* environment variables.
 func FromEnv() (*Provider, error) {
+	return FromEnvAt(os.Getenv("YAP_URL"))
+}
+
+// FromEnvAt is FromEnv with the server's resolved public URL.
+func FromEnvAt(publicURL string) (*Provider, error) {
 	return New(Config{
-		Issuer:      os.Getenv("YAP_OIDC_ISSUER"),
-		Audience:    os.Getenv("YAP_OIDC_AUDIENCE"),
-		JWKSURL:     os.Getenv("YAP_OIDC_JWKS_URL"),
-		IDClaim:     os.Getenv("YAP_OIDC_ID_CLAIM"),
-		UserClaim:   os.Getenv("YAP_OIDC_USER_CLAIM"),
-		GroupsClaim: os.Getenv("YAP_OIDC_GROUPS_CLAIM"),
+		PublicURL:    publicURL,
+		ClientID:     os.Getenv("YAP_OIDC_CLIENT_ID"),
+		ClientSecret: os.Getenv("YAP_OIDC_CLIENT_SECRET"),
+		CookieSecret: os.Getenv("YAP_OIDC_COOKIE_SECRET"),
+		Scopes:       strings.Fields(os.Getenv("YAP_OIDC_SCOPES")),
+		Issuer:       os.Getenv("YAP_OIDC_ISSUER"),
+		Audience:     os.Getenv("YAP_OIDC_AUDIENCE"),
+		JWKSURL:      os.Getenv("YAP_OIDC_JWKS_URL"),
+		IDClaim:      os.Getenv("YAP_OIDC_ID_CLAIM"),
+		UserClaim:    os.Getenv("YAP_OIDC_USER_CLAIM"),
+		GroupsClaim:  os.Getenv("YAP_OIDC_GROUPS_CLAIM"),
 	})
 }
 
@@ -127,13 +154,21 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &Provider{cfg: cfg, now: time.Now, jwksURL: cfg.JWKSURL}, nil
+	p := &Provider{cfg: cfg, now: time.Now, jwksURL: cfg.JWKSURL}
+	if cfg.ClientID != "" {
+		login, err := newBrowserLogin(cfg)
+		if err != nil {
+			return nil, err
+		}
+		p.login = login
+	}
+	return p, nil
 }
 
 // checkURL wants https, or http on loopback.
 func checkURL(what, raw string) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return fmt.Errorf("oidc provider: the %s %q is not a URL", what, raw)
 	}
 	if u.Scheme == "https" {
@@ -153,6 +188,13 @@ func unauthenticated(format string, a ...any) error {
 
 // Authenticate implements auth.Provider.
 func (p *Provider) Authenticate(ctx context.Context, r *http.Request) (auth.Identity, error) {
+	if p.useSession(r) {
+		var id auth.Identity
+		if !p.login.read(r, sessionCookie, &id) || !id.Expires.After(p.now()) {
+			return auth.Identity{}, auth.ErrUnauthenticated
+		}
+		return id, nil
+	}
 	tok, ok := auth.Bearer(r)
 	if !ok {
 		return auth.Identity{}, auth.ErrUnauthenticated
@@ -161,12 +203,19 @@ func (p *Provider) Authenticate(ctx context.Context, r *http.Request) (auth.Iden
 	if err != nil {
 		return auth.Identity{}, err
 	}
-	id, err := cl.Identity(claims.Names{ID: p.cfg.IDClaim, User: p.cfg.UserClaim, Name: p.cfg.NameClaim, Groups: p.cfg.GroupsClaim})
+	if p.login != nil && cl.HasAudience(p.cfg.ClientID) {
+		return auth.Identity{}, unauthenticated("browser tokens cannot be used as API credentials")
+	}
+	id, err := p.identity(cl)
 	if err != nil {
 		return auth.Identity{}, err
 	}
 	id.Expires, _, _ = cl.Time("exp")
 	return id, nil
+}
+
+func (p *Provider) identity(cl claims.Set) (auth.Identity, error) {
+	return cl.Identity(claims.Names{ID: p.cfg.IDClaim, User: p.cfg.UserClaim, Name: p.cfg.NameClaim, Groups: p.cfg.GroupsClaim})
 }
 
 type header struct {
@@ -179,6 +228,10 @@ type header struct {
 // auth.ErrUnauthenticated for a bad token, and auth.ErrUnavailable when the
 // keys cannot be fetched.
 func (p *Provider) Verify(ctx context.Context, tok string) (claims.Set, error) {
+	return p.verifyToken(ctx, tok, p.cfg.Audience)
+}
+
+func (p *Provider) verifyToken(ctx context.Context, tok, audience string) (claims.Set, error) {
 	if len(tok) > maxToken {
 		return nil, unauthenticated("the token is longer than %d bytes", maxToken)
 	}
@@ -222,13 +275,13 @@ func (p *Provider) Verify(ctx context.Context, tok string) (claims.Set, error) {
 	if err != nil {
 		return nil, unauthenticated("bad claims: %v", err)
 	}
-	if err := p.checkClaims(cl); err != nil {
+	if err := p.checkClaims(cl, audience); err != nil {
 		return nil, err
 	}
 	return cl, nil
 }
 
-func (p *Provider) checkClaims(cl claims.Set) error {
+func (p *Provider) checkClaims(cl claims.Set, audience string) error {
 	now := p.now()
 	if iss, _ := cl["iss"].(string); iss != p.cfg.Issuer {
 		return unauthenticated("issuer %q is not %q", iss, p.cfg.Issuer)
@@ -249,7 +302,7 @@ func (p *Provider) checkClaims(cl claims.Set) error {
 	case ok && now.Add(leeway).Before(nbf):
 		return unauthenticated("the token is not valid before %s", nbf.UTC().Format(time.RFC3339))
 	}
-	if a := p.cfg.Audience; a != "" && !cl.HasAudience(a) {
+	if a := audience; a != "" && !cl.HasAudience(a) {
 		return unauthenticated("the token is not for %q", a)
 	}
 	return nil
@@ -377,7 +430,11 @@ func (p *Provider) refresh(ctx context.Context) ([]key, error) {
 	var keys []key
 	var err error
 	if jwksURL == "" {
-		jwksURL, err = p.discover(ctx)
+		var doc *discovery
+		doc, err = p.discover(ctx)
+		if err == nil {
+			jwksURL = doc.JWKSURI
+		}
 	}
 	if err == nil {
 		keys, err = p.fetchKeys(ctx, jwksURL)
@@ -419,26 +476,35 @@ func (p *Provider) getJSON(ctx context.Context, u string, v any) error {
 	return nil
 }
 
-// discover finds the JWKS URL in the issuer's OpenID configuration.
-func (p *Provider) discover(ctx context.Context) (string, error) {
-	var doc struct {
-		Issuer  string `json:"issuer"`
-		JWKSURI string `json:"jwks_uri"`
+type discovery struct {
+	Issuer        string `json:"issuer"`
+	JWKSURI       string `json:"jwks_uri"`
+	Authorization string `json:"authorization_endpoint"`
+	Token         string `json:"token_endpoint"`
+}
+
+// discover shares the issuer document between browser and bearer requests.
+func (p *Provider) discover(ctx context.Context) (*discovery, error) {
+	p.discovering.Lock()
+	defer p.discovering.Unlock()
+	if p.doc != nil {
+		return p.doc, nil
 	}
+	var doc discovery
 	u := strings.TrimSuffix(p.cfg.Issuer, "/") + "/.well-known/openid-configuration"
 	if err := p.getJSON(ctx, u, &doc); err != nil {
-		return "", err
+		return nil, err
 	}
 	if doc.Issuer != p.cfg.Issuer {
-		return "", fmt.Errorf("%s names the issuer %q, not %q", u, doc.Issuer, p.cfg.Issuer)
+		return nil, fmt.Errorf("%s names the issuer %q, not %q", u, doc.Issuer, p.cfg.Issuer)
 	}
-	if doc.JWKSURI == "" {
-		return "", fmt.Errorf("%s gives no jwks_uri", u)
+	if p.cfg.JWKSURL == "" {
+		if err := checkURL("jwks_uri", doc.JWKSURI); err != nil {
+			return nil, err
+		}
 	}
-	if err := checkURL("jwks_uri", doc.JWKSURI); err != nil {
-		return "", err
-	}
-	return doc.JWKSURI, nil
+	p.doc = &doc
+	return p.doc, nil
 }
 
 type jwk struct {

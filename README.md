@@ -128,6 +128,34 @@ provider lists all its settings.
 Yap caches an identity for at most 10 minutes, or until the token expires, so a
 token revoked at the issuer can work that much longer.
 
+### Browser sign-in
+
+The `token` provider includes a sign-in form. To offer the same form for
+opaque tokens, set `YAP_INTROSPECTION_TOKEN_LOGIN=true`. The form stores the
+token in an HttpOnly cookie for up to 30 days, capped by the token's expiry.
+Use HTTPS and set `X-Forwarded-Proto: https` at a TLS-terminating proxy.
+
+For OpenID Connect, register a browser client for the authorization code flow
+with PKCE (S256). Set the exact redirect URI to your public Yap origin
+followed by `/login/callback`. For example, with
+`--url https://yap.example`, register `https://yap.example/login/callback`.
+
+| Setting | Purpose |
+| --- | --- |
+| `YAP_OIDC_CLIENT_ID` | Enables browser sign-in. Use a client ID distinct from the bearer API audience. |
+| `YAP_OIDC_COOKIE_SECRET` | Generate once with `openssl rand -hex 32`. Keep it private and share it across replicas. Rotating it ends existing sessions. |
+| `YAP_OIDC_CLIENT_SECRET` | Set for confidential clients using `client_secret_basic`. Omit for public clients. |
+| `YAP_OIDC_SCOPES` | Space-separated scopes, default `openid profile`. Include any scope your issuer requires for groups. |
+
+Yap discovers the authorization and token endpoints from `YAP_OIDC_ISSUER`.
+It verifies the ID token and keeps the resulting identity in an encrypted
+cookie until the ID token or the resolved identity expires, whichever comes
+first. Group membership in that session reflects sign-in time. Sign out of
+Yap to clear the local session. The issuer may still have its own session.
+
+Browser cookies do not authenticate `/mcp` or `/wake`. With browser sign-in
+disabled, the OIDC and introspection providers keep their bearer-only behavior.
+
 ## Your own identity provider
 
 Implement `auth.Provider` in a package of your own, in any repository, and build Yap
@@ -151,7 +179,23 @@ don't ask their people to sign in again. A
 storage of your own is added the same way, with `yap.WithStorage`, and must pass the
 conformance suite in `store/storetest`. For another SQL database, a
 `sqlstore.Dialect` is usually enough: `sqlstore.New(ctx, db, dialect, log)` runs
-Yap's own statements on it.
+Yap's own statements on it. For test cleanup, `sqlstore.Tables()` returns all
+managed tables, including `meta`.
+
+If API tokens and browser sign-in use different issuers, return
+`auth.Split(api, browser)` from your provider factory. Both providers must
+assign the same stable `auth.Identity.ID` to the same person. Set
+`oidc.Config.PublicURL` to the external origin and use `oidc.Config.Resolve`
+for a directory lookup at sign-in. It receives the verified raw ID token and
+its claims. Keep the resolved identity small enough to fit a 4 KiB sealed
+cookie. Return only the groups Yap needs for policy decisions.
+
+A custom bearer provider can embed `auth.TokenLogin`, call `p.Token(r)` in
+`Authenticate`, and return `p.TokenLogin.Handler(p)` from `LoginHandler`.
+The helper implements `auth.CacheKey`. For a custom session cookie, implement
+`CacheKey(*http.Request) string` with the credential that determines the
+identity. Return an empty string to skip caching. Yap stores only the hash
+of the key, and `auth.Uncacheable` takes precedence.
 
 Extensions that add MCP tools, Overview cards and explorer tabs under `/x/<name>`
 implement `server.Extension` and are linked in the same way:

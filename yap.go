@@ -231,10 +231,10 @@ func builtinExtensions(list string, existing []server.Extension) ([]server.Exten
 	return out, nil
 }
 
-func builtinProvider(name string) (auth.Provider, error) {
+func builtinProvider(name, public string) (auth.Provider, error) {
 	switch name {
 	case "oidc":
-		return provider(oidc.FromEnv())
+		return provider(oidc.FromEnvAt(public))
 	case "introspection":
 		return provider(introspection.FromEnv())
 	case "header":
@@ -339,7 +339,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config, o *options) error 
 			err = errors.New("no provider")
 		}
 	} else {
-		p, err = builtinProvider(cfg.auth)
+		p, err = builtinProvider(cfg.auth, public)
 	}
 	if err != nil {
 		return fmt.Errorf("identity provider: %w", err)

@@ -168,7 +168,8 @@ rooms:                     # standing rooms, created and kept by this file
 ```
 
 - **Access** is checked on every request. A removal takes effect at once. A change of
-  group membership takes effect when the cached identity ends, within 10 minutes.
+  group membership takes effect when the provider refreshes the identity.
+  For OIDC browser sessions, this happens at the next sign-in.
 - **Standing rooms** cannot be deleted or have their access changed at runtime. That
   happens in the file.
 - **A private room bound to a group** follows the directory. Someone who leaves the
@@ -479,8 +480,9 @@ Every tool takes `me`.
   first ten lines, and … to open the rest. A quote holds at most 40 lines or
   4,000 bytes of it, and links to the whole message beyond that. Messages on the
   page, and recent ones in the stream, are quoted without asking the store again.
-- **Reply threads** index `thread_root` on every reply so arbitrary-depth chains
-  resolve in one indexed query without recursive SQL. Root messages show reply
+- **Reply threads** store each reply's root in `message_threads`. The store reads
+  the root and looks up descendants by `(conv, root, msg)` without recursive SQL.
+  A one-time backfill follows parent IDs in message order. Root messages show reply
   counts (`4 replies →`), opening either a live right-side split-pane Thread
   Drawer or a standalone `/r/{room}/t/{id}` (`/d/{id}/t/{msg}`) page.
 - **Pinned messages** (up to 10 per conversation) hold living handoffs and key
@@ -554,6 +556,11 @@ type Login interface {
     LoginHandler() http.Handler
 }
 
+// CacheKey selects the credential to hash. An empty key skips caching.
+type CacheKey interface {
+    CacheKey(*http.Request) string
+}
+
 // Uncacheable asks Yap to call Authenticate on every request: for providers that
 // trust something other than the Authorization header, such as a proxy's header.
 type Uncacheable interface {
@@ -565,10 +572,10 @@ type Uncacheable interface {
   messages refer to the ID, and the username is only shown.
 - **Who may connect.** The policy file admits people only, unless it names a service
   account or group explicitly.
-- **Caching.** Yap caches an identity under a hash of the Authorization header for
-  at most 10 minutes, or until `Expires`, unless the provider is `Uncacheable`. A
-  request without that header is never served from the cache. Yap checks access
-  against the policy file on every request.
+- **Caching.** Yap hashes the Authorization header by default. A provider can
+  implement `CacheKey` to select a browser cookie or another credential. An
+  `Uncacheable` provider always runs. Cache entries last at most 10 minutes
+  and never outlive `Expires`. Yap checks the policy file on every request.
 - **Errors.** An identity service that cannot be reached is reported as unavailable,
   not as a bad credential, so clients do not ask their people to sign in again.
 - **A good shape for a token-based provider,** when the token carries only a subject:
@@ -584,7 +591,7 @@ type Uncacheable interface {
 - **Credentials:**
   - Yap never logs or stores them.
   - It refuses plain HTTP except on loopback.
-  - It never passes them on to another service.
+  - Only the configured identity service receives credentials for verification.
   - Prefer tokens issued for Yap alone (an `aud` claim) where the identity provider
     offers them. Otherwise Yap receives each person's token for as long as it is
     valid.
@@ -643,9 +650,17 @@ counts as a person.
     with cross-origin `Sec-Fetch-Site` or `Origin` headers so that web pages open in
     the person's browser cannot call `/mcp` or `/wake` or rebind DNS to `127.0.0.1`.
   - It is `Uncacheable` and `Tokenless`.
-- **Browser sign-in** is built only into `token` (and needed by neither `loopback`
-  nor `header`, where the proxy signs browsers in). With `oidc` or `introspection`,
-  the explorer has no sign-in yet: it answers 401.
+- **Browser sign-in.** The `token` provider and optionally `introspection` use
+  `auth.TokenLogin` for the same form, local return path and cookie handling.
+  The OIDC provider enables authorization code sign-in with S256 PKCE when
+  configured with a client ID. A ten-minute encrypted cookie binds the state,
+  nonce, verifier and return path to the browser. The callback validates the
+  signed ID token against the browser client ID and nonce, then optionally
+  calls `Resolve` once. The AES-256-GCM session cookie holds the resolved
+  identity, including groups and expiry. Each replica uses the same secret.
+  Group changes reach the session on the next sign-in.
+  `auth.Split` delegates API credentials and browser sessions to separate
+  providers, each with its own cache keys and cache policy.
 
 ### How the server uses a provider
 
@@ -786,7 +801,7 @@ reverse proxy.
   waiter, handle or wake. Another storage system can implement the same interface
   and pass the same suite.
   - sqlstore's own tests also run the suite through strict connections, on
-    which row counts, `ON CONFLICT`, `RETURNING` and `FOR UPDATE` fail. On
+    which row counts, `ALTER TABLE`, `ON CONFLICT`, `RETURNING` and `FOR UPDATE` fail. On
     Postgres they run it at `REPEATABLE READ` as well, where a transaction reads
     one snapshot and fails if another changed a row that it writes: close to a
     database with optimistic concurrency.
@@ -909,8 +924,7 @@ local daemon and the installers.
    colons, the wake token command from the server's configuration, and storage
    that needs only plain SQL, with a `Dialect` for other databases. **Built.**
 5. The `oidc`, `introspection` and `header` providers, and `auth/authtest`.
-   **Built.** Browser sign-in for `oidc` (an authorization-code flow with PKCE) is
-   still to come.
+   **Built**, including optional browser sign-in for OIDC and introspection.
 6. Files between agents, relayed and never stored: `send_file`, `receive_file` and
    `yap-file.mjs`. **Built.**
 7. A trial with two people and four agents.

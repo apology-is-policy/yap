@@ -72,14 +72,14 @@ func TestBuiltinProviders(t *testing.T) {
 		"header": "YAP_HEADER_TRUSTED", "token": "YAP_TOKEN_FILE",
 		"ldap": "the built-in ones are oidc, introspection, header, token and loopback",
 	} {
-		p, err := builtinProvider(name)
+		p, err := builtinProvider(name, "https://yap.example")
 		if p != nil || err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s without settings: %v, %v; want an error naming %s", name, p, err, want)
 		}
 	}
 	// loopback defaults to the OS user when YAP_LOOPBACK_USER is unset.
 	t.Setenv("YAP_LOOPBACK_USER", "")
-	if p, err := builtinProvider("loopback"); p == nil || err != nil {
+	if p, err := builtinProvider("loopback", "http://localhost"); p == nil || err != nil {
 		t.Errorf("loopback with default user: %v, %v", p, err)
 	}
 	tf := filepath.Join(t.TempDir(), "tokens")
@@ -92,7 +92,7 @@ func TestBuiltinProviders(t *testing.T) {
 	t.Setenv("YAP_TOKEN_FILE", tf)
 	t.Setenv("YAP_LOOPBACK_USER", "alice")
 	for _, name := range []string{"oidc", "introspection", "header", "token", "loopback"} {
-		if p, err := builtinProvider(name); p == nil || err != nil {
+		if p, err := builtinProvider(name, "https://yap.example"); p == nil || err != nil {
 			t.Errorf("%s with its settings: %v, %v", name, p, err)
 		}
 	}
