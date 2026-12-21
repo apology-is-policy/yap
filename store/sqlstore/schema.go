@@ -199,11 +199,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.metaTable(ctx); err != nil {
 		return fmt.Errorf("meta table: %w", err)
 	}
-	unlock, err := s.lockSchema(ctx)
+	lock, err := s.lockSchema(ctx)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.release()
 	done := 0
 	var v string
 	switch err := s.row(ctx, "SELECT v FROM meta WHERE k = 'schema'").Scan(&v); {
@@ -222,13 +222,16 @@ func (s *Store) migrate(ctx context.Context) error {
 		if stmt == "" {
 			continue // reserved preview position
 		}
-		if !s.d.DDLInTransaction {
+		separate := !s.d.DDLInTransaction && strings.HasPrefix(stmt, "CREATE ")
+		if separate {
 			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-				return fmt.Errorf("schema statement %d: %w", i+1, err)
+				if s.d.AlreadyExists == nil || !s.d.AlreadyExists(err) {
+					return fmt.Errorf("schema statement %d: %w", i+1, err)
+				}
 			}
 		}
 		err := s.tx(ctx, func(t *txn) error {
-			if s.d.DDLInTransaction {
+			if !separate {
 				if _, err := t.exec(ctx, stmt); err != nil {
 					return fmt.Errorf("schema statement %d: %w", i+1, err)
 				}
@@ -244,59 +247,101 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("schema progress %d: %w", i+1, err)
 		}
 	}
-	return s.backfillThreads(ctx)
+	return s.backfillThreads(ctx, lock)
 }
 
 const insertThread = "INSERT INTO message_threads (conv, msg, root) VALUES (?, ?, ?)"
 
-// backfillThreads runs once under the schema lock. Replies always follow
-// their parent in ID order, so only earlier replies need to stay in memory.
-// Use a new marker even if the preview already filled its inline column.
-func (s *Store) backfillThreads(ctx context.Context) error {
-	var done string
-	err := s.row(ctx, "SELECT v FROM meta WHERE k = 'message_threads'").Scan(&done)
-	if err == nil {
-		return nil
+const threadBatch = 200
+
+// backfillThreads resumes at the last committed batch. Recheck newer
+// replies on each startup in case a previous writer missed the mapping.
+// A fixed upper bound keeps startup finite while another replica is live.
+func (s *Store) backfillThreads(ctx context.Context, lock *schemaLock) error {
+	var high, after int64
+	if err := s.row(ctx, "SELECT id FROM messages ORDER BY id DESC LIMIT 1").Scan(&high); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("thread high water mark: %w", err)
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	var marker string
+	err := s.row(ctx, "SELECT v FROM meta WHERE k = 'message_threads'").Scan(&marker)
+	create := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !create {
 		return fmt.Errorf("thread backfill check: %w", err)
 	}
-	rows, err := s.query(ctx, `SELECT m.conv, m.id, m.reply_to FROM messages m
-		JOIN messages p ON p.id = m.reply_to AND p.conv = m.conv
-		WHERE m.reply_to <> 0 ORDER BY m.id`)
-	if err != nil {
-		return fmt.Errorf("thread backfill read: %w", err)
-	}
-	type reply struct{ conv, id, root int64 }
-	var replies []reply
-	roots := make(map[int64]int64)
-	for rows.Next() {
-		var r reply
-		if err := rows.Scan(&r.conv, &r.id, &r.root); err != nil {
-			rows.Close()
-			return err
+	// The first preview wrote "1" for the entire database.
+	if value, ok := strings.CutPrefix(marker, "through:"); ok {
+		after, err = strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("thread progress: %w", err)
 		}
-		if root := roots[r.root]; root != 0 {
-			r.root = root
+		if after > high {
+			after = 0
 		}
-		roots[r.id] = r.root
-		replies = append(replies, r)
 	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return s.tx(ctx, func(t *txn) error {
-		for _, r := range replies {
-			if _, err := t.exec(ctx, insertThread, r.conv, r.id, r.root); err != nil {
+	for create || after < high {
+		rows, err := s.query(ctx, `SELECT m.conv, m.id, m.reply_to, COALESCE(parent.root, m.reply_to), COALESCE(cur.root, 0)
+			FROM messages m JOIN messages p ON p.id = m.reply_to AND p.conv = m.conv
+			LEFT JOIN message_threads parent ON parent.msg = p.id AND parent.conv = p.conv
+			LEFT JOIN message_threads cur ON cur.msg = m.id AND cur.conv = m.conv
+			WHERE m.id > ? AND m.id <= ? AND m.reply_to <> 0 ORDER BY m.id LIMIT ?`, after, high, threadBatch)
+		if err != nil {
+			return fmt.Errorf("thread backfill read: %w", err)
+		}
+		type reply struct{ conv, id, root, old int64 }
+		var changes []reply
+		roots := make(map[int64]int64)
+		end := high
+		for rows.Next() {
+			var r reply
+			var parent int64
+			if err := rows.Scan(&r.conv, &r.id, &parent, &r.root, &r.old); err != nil {
+				rows.Close()
 				return err
 			}
+			// A parent's mapping may itself be changing in this batch.
+			if root := roots[parent]; root != 0 {
+				r.root = root
+			}
+			roots[r.id] = r.root
+			if r.root != r.old {
+				changes = append(changes, r)
+			}
+			if len(roots) == threadBatch {
+				end = r.id
+			}
 		}
-		_, err := t.exec(ctx, "INSERT INTO meta (k, v) VALUES ('message_threads', '1')")
-		return err
-	})
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		progress := "through:" + strconv.FormatInt(end, 10)
+		err = lock.batch(ctx, func(t *txn) error {
+			for _, r := range changes {
+				var err error
+				if r.old == 0 {
+					_, err = t.exec(ctx, insertThread, r.conv, r.id, r.root)
+				} else {
+					_, err = t.exec(ctx, "UPDATE message_threads SET root = ? WHERE msg = ?", r.root, r.id)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if create {
+				_, err := t.exec(ctx, "INSERT INTO meta (k,v) VALUES ('message_threads', ?)", progress)
+				return err
+			}
+			_, err := t.exec(ctx, "UPDATE meta SET v = ? WHERE k = 'message_threads'", progress)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("thread backfill after %d: %w", after, err)
+		}
+		after, create = end, false
+	}
+	return nil
 }
 
 // metaTable creates the meta table unless it exists.
@@ -325,8 +370,45 @@ func (s *Store) metaTable(ctx context.Context) error {
 // it over from a process that stopped while it held it.
 const staleLock = 2 * time.Minute
 
-// lockSchema takes the schema lock, a row in meta, and returns its release.
-func (s *Store) lockSchema(ctx context.Context) (func(), error) {
+type schemaLock struct {
+	store *Store
+	token string
+}
+
+func (l *schemaLock) release() {
+	ctx := context.Background()
+	l.store.tx(ctx, func(t *txn) error {
+		_, err := t.exec(ctx, "DELETE FROM meta WHERE k = 'lock' AND v = ?", l.token)
+		return err
+	})
+}
+
+// batch renews the lock and records the work in the same transaction.
+// A former owner cannot commit after another process took over.
+func (l *schemaLock) batch(ctx context.Context, fn func(*txn) error) error {
+	_, owner, _ := strings.Cut(l.token, " ")
+	next := strconv.FormatInt(time.Now().UnixMilli(), 10) + " " + owner
+	err := l.store.tx(ctx, func(t *txn) error {
+		if _, err := t.exec(ctx, "UPDATE meta SET v = ? WHERE k = 'lock' AND v = ?", next, l.token); err != nil {
+			return err
+		}
+		var current string
+		if err := t.row(ctx, "SELECT v FROM meta WHERE k = 'lock'").Scan(&current); err != nil {
+			return err
+		}
+		if next != current {
+			return errors.New("schema lock changed owner")
+		}
+		return fn(t)
+	})
+	if err == nil {
+		l.token = next
+	}
+	return err
+}
+
+// lockSchema takes the schema lock, a row in meta.
+func (s *Store) lockSchema(ctx context.Context) (*schemaLock, error) {
 	b := make([]byte, 6)
 	rand.Read(b)
 	for {
@@ -347,12 +429,7 @@ func (s *Store) lockSchema(ctx context.Context) (func(), error) {
 			return nil, fmt.Errorf("schema lock: %w", err)
 		}
 		if held == "" {
-			return func() {
-				s.tx(context.Background(), func(t *txn) error {
-					_, err := t.exec(context.Background(), "DELETE FROM meta WHERE k = 'lock' AND v = ?", token)
-					return err
-				})
-			}, nil
+			return &schemaLock{store: s, token: token}, nil
 		}
 		since, _, _ := strings.Cut(held, " ")
 		if at, err := strconv.ParseInt(since, 10, 64); err != nil || time.Since(time.UnixMilli(at)) > staleLock {

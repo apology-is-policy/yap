@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -333,4 +334,31 @@ func TestPostgres(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+func TestNontransactionalDDLResume(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "yap.db")
+	openShared(t, path).Close()
+	db, err := sqlstore.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after the table CREATE but before its progress
+	// update. Reopening must finish the missing index as well.
+	if _, err := db.ExecContext(ctx, `DROP INDEX message_threads_root;
+		UPDATE meta SET v = '31' WHERE k = 'schema'`); err != nil {
+		t.Fatal(err)
+	}
+	d := shared()
+	d.AlreadyExists = func(err error) bool { return strings.Contains(err.Error(), "table message_threads already exists") }
+	s, err := sqlstore.New(ctx, db, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var n int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name='message_threads_root'").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("index count: %d, %v", n, err)
+	}
 }

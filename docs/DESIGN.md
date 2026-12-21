@@ -482,7 +482,7 @@ Every tool takes `me`.
   page, and recent ones in the stream, are quoted without asking the store again.
 - **Reply threads** store each reply's root in `message_threads`. The store reads
   the root and looks up descendants by `(conv, root, msg)` without recursive SQL.
-  A one-time backfill follows parent IDs in message order. Root messages show reply
+  A resumable backfill follows parent IDs in message order. Root messages show reply
   counts (`4 replies →`), opening either a live right-side split-pane Thread
   Drawer or a standalone `/r/{room}/t/{id}` (`/d/{id}/t/{msg}`) page.
 - **Pinned messages** (up to 10 per conversation) hold living handoffs and key
@@ -653,8 +653,8 @@ counts as a person.
 - **Browser sign-in.** The `token` provider and optionally `introspection` use
   `auth.TokenLogin` for the same form, local return path and cookie handling.
   The OIDC provider enables authorization code sign-in with S256 PKCE when
-  configured with a client ID. A ten-minute encrypted cookie binds the state,
-  nonce, verifier and return path to the browser. The callback validates the
+  configured with a client ID. Each sign-in attempt uses a separate ten-minute
+  encrypted cookie for the state, nonce, verifier and return path. The callback validates the
   signed ID token against the browser client ID and nonce, then optionally
   calls `Resolve` once. The AES-256-GCM session cookie holds the resolved
   identity, including groups and expiry. Each replica uses the same secret.
@@ -790,7 +790,10 @@ reverse proxy.
     nothing.
   - Processes that start together take turns creating or upgrading the schema
     through a lock row. Schema statements run inside transactions where the
-    database allows it, and on their own otherwise.
+    database allows it, and on their own otherwise. Thread backfill renews the
+    lock and saves the last processed message ID with each committed batch.
+    See the [upgrade instructions](../README.md#upgrading-to-v04) for rollout
+    and test cleanup.
   - Another SQL database needs only a `Dialect` and `sqlstore.New`, plugged in with
     `yap.WithStorage`.
 - **Conformance.** One suite in `store/storetest` runs against each implementation

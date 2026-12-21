@@ -66,6 +66,11 @@ type Dialect struct {
 	// with other statements. Without it, each schema statement runs on its
 	// own, and sqlstore records its progress after it.
 	DDLInTransaction bool
+	// AlreadyExists optionally recognizes the driver's duplicate table or
+	// index error. For nontransactional DDL this allows a restart after a
+	// CREATE succeeded but its progress record was interrupted. Only use
+	// with a schema managed exclusively by sqlstore.
+	AlreadyExists func(error) bool
 	// Retryable reports whether an error means that the transaction lost a
 	// conflict with another one and should run again from the start. Such
 	// errors may come from any statement or from COMMIT. A violated unique

@@ -107,6 +107,25 @@ rooms:
 Yap reads it again when it changes. A file with a mistake is refused, and the last
 good one stays in force.
 
+## Upgrading to v0.4
+
+1. Stop all old writers, including other replicas, and back up the database.
+   Keep the backup for rollback. Older builds refuse newer schemas.
+2. Start one upgraded instance. It creates the missing tables and indexes,
+   then builds the thread index in batches of 200 replies. Interrupted
+   backfills resume from the last committed batch. Each later startup
+   reconciles replies written since the previous check.
+3. Check an existing conversation and a nested reply, then start the other
+   upgraded replicas. Keep all writers on the same version.
+
+A SQL adapter returning `sqlstore.New` inherits the new methods. Independent
+stores must implement the updated `store.Store` interface and run
+`storetest.Run`. On engines with nontransactional DDL, the optional
+`Dialect.AlreadyExists` callback can recognize a duplicate table or index
+after an interrupted CREATE. Use the driver's precise duplicate-object error
+and only on a schema managed exclusively by Yap. Otherwise, check the last
+schema statement against the database before retrying an interrupted upgrade.
+
 ## Identity providers
 
 Each built-in provider reads its settings from the environment:
@@ -180,11 +199,14 @@ storage of your own is added the same way, with `yap.WithStorage`, and must pass
 conformance suite in `store/storetest`. For another SQL database, a
 `sqlstore.Dialect` is usually enough: `sqlstore.New(ctx, db, dialect, log)` runs
 Yap's own statements on it. For test cleanup, `sqlstore.Tables()` returns all
-managed tables, including `meta`.
+managed tables. When clearing rows between conformance tests, skip `meta`
+and `counters`. Preserve the schema metadata and reset the existing counter
+values to zero. Run this cleanup only on an isolated test database.
 
 If API tokens and browser sign-in use different issuers, return
 `auth.Split(api, browser)` from your provider factory. Both providers must
-assign the same stable `auth.Identity.ID` to the same person. Set
+assign the same stable `auth.Identity.ID` to the same person and agree on
+username, person status and policy groups. Set
 `oidc.Config.PublicURL` to the external origin and use `oidc.Config.Resolve`
 for a directory lookup at sign-in. It receives the verified raw ID token and
 its claims. Keep the resolved identity small enough to fit a 4 KiB sealed
@@ -192,7 +214,8 @@ cookie. Return only the groups Yap needs for policy decisions.
 
 A custom bearer provider can embed `auth.TokenLogin`, call `p.Token(r)` in
 `Authenticate`, and return `p.TokenLogin.Handler(p)` from `LoginHandler`.
-The helper implements `auth.CacheKey`. For a custom session cookie, implement
+The helper implements `auth.CacheKey`. Set `TokenLogin.Secure` to require
+Secure cookies even behind a proxy. For a custom session cookie, implement
 `CacheKey(*http.Request) string` with the credential that determines the
 identity. Return an empty string to skip caching. Yap stores only the hash
 of the key, and `auth.Uncacheable` takes precedence.

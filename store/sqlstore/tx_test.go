@@ -220,3 +220,70 @@ func TestRetryableErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestThreadBackfillResume(t *testing.T) {
+	s := retrying(t)
+	ctx := t.Context()
+	room, err := s.CreateRoom(ctx, store.Conversation{Name: "build"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parent int64
+	appendMessage := func() {
+		t.Helper()
+		m, err := s.Append(ctx, store.NewMessage{Conv: room.ID, ReplyTo: parent, Author: "bob", Person: "bob", Text: "step"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent = m.Message.ID
+	}
+	for range threadBatch + 5 {
+		appendMessage()
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM message_threads"); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := s.lockSchema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("stop after first batch")
+	batches := 0
+	s.testHook = func(*txn) error {
+		batches++
+		if batches == 2 {
+			return stop
+		}
+		return nil
+	}
+	err = s.backfillThreads(ctx, lock)
+	s.testHook = nil
+	lock.release()
+	if !errors.Is(err, stop) {
+		t.Fatalf("interrupted backfill: %v", err)
+	}
+	var n int
+	if err := s.row(ctx, "SELECT count(*) FROM message_threads").Scan(&n); err != nil || n != threadBatch {
+		t.Fatalf("committed mappings: %d %v", n, err)
+	}
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if th, err := s.Thread(ctx, room.ID, parent); err != nil || len(th) != threadBatch+5 {
+		t.Fatalf("resumed thread length: %d, %v", len(th), err)
+	}
+
+	// A late old writer missed a mapping. The next reply then picked
+	// that message as its root. Reconcile both on the next startup.
+	appendMessage()
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM message_threads WHERE msg = ?", parent); err != nil {
+		t.Fatal(err)
+	}
+	appendMessage()
+	if err := s.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if th, err := s.Thread(ctx, room.ID, parent); err != nil || len(th) != threadBatch+7 {
+		t.Fatalf("reconciled thread length: %d, %v", len(th), err)
+	}
+}
