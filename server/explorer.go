@@ -137,6 +137,7 @@ func (s *Server) browser(h func(http.ResponseWriter, *http.Request, *viewer)) ht
 					r.Header.Get("X-Yap-Fragment") == "" && r.Header.Get("X-Yap-Fetch") == "" {
 					http.Redirect(w, r, "/login/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 				} else {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="yap"`)
 					http.Error(w, "Session expired. Sign in again in another tab, then retry.", http.StatusUnauthorized)
 				}
 				return
