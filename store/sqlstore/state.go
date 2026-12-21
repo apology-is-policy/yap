@@ -2,8 +2,10 @@ package sqlstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -53,11 +55,15 @@ func (s *Store) States(ctx context.Context, ns string) ([]store.StateEntry, erro
 // UpdateState implements store.Store.
 func (s *Store) UpdateState(ctx context.Context, ns, key string, at time.Time, fn func(cur []byte) ([]byte, error)) ([]byte, error) {
 	var out []byte
+	// At READ COMMITTED, an UPDATE that finds no row takes no lock. A
+	// subsequent SELECT could see a concurrent insert and update it from
+	// an unlocked value. Reserve the key before reading, even if absent.
+	// Hash the pair to fit one metadata key. The reservation is inserted
+	// and removed in the same transaction, so it cannot survive a crash.
+	lock := fmt.Sprintf("state-%x", sha256.Sum256([]byte(ns+"\x00"+key)))
 	err := s.tx(ctx, func(t *txn) error {
 		out = nil
-		// Touch the row first so a database with locks holds other writers of
-		// this key until COMMIT, and one with optimistic concurrency checks it.
-		if _, err := t.exec(ctx, "UPDATE ext_state SET updated = updated WHERE ns = ? AND k = ?", ns, key); err != nil {
+		if _, err := t.exec(ctx, "INSERT INTO meta (k, v) VALUES (?, 'state')", lock); err != nil {
 			return err
 		}
 		var raw string
@@ -76,31 +82,27 @@ func (s *Store) UpdateState(ctx context.Context, ns, key string, at time.Time, f
 		if err != nil {
 			return err
 		}
-		ts := ms(at)
-		if next == nil {
-			if !exists {
-				return nil
-			}
-			if _, err := t.exec(ctx, "DELETE FROM ext_state WHERE ns = ? AND k = ?", ns, key); err != nil {
-				return err
-			}
+		switch {
+		case next == nil && !exists:
+			// A missing key stays missing without notifying subscribers.
+		case next == nil:
+			_, err = t.exec(ctx, "DELETE FROM ext_state WHERE ns = ? AND k = ?", ns, key)
+		case !exists:
+			_, err = t.exec(ctx, "INSERT INTO ext_state (ns, k, val, updated) VALUES (?, ?, ?, ?)",
+				ns, key, string(next), ms(at))
+		default:
+			_, err = t.exec(ctx, "UPDATE ext_state SET val = ?, updated = ? WHERE ns = ? AND k = ?",
+				string(next), ms(at), ns, key)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := t.exec(ctx, "DELETE FROM meta WHERE k = ?", lock); err != nil {
+			return err
+		}
+		if exists || next != nil {
 			t.emit(store.Event{Kind: store.EvState, Name: ns})
-			return nil
 		}
-		if !exists {
-			// If another transaction inserted the same key meanwhile, the
-			// primary key fails as retryable, and the retry finds the row.
-			if _, err := t.exec(ctx, "INSERT INTO ext_state (ns, k, val, updated) VALUES (?, ?, ?, ?)",
-				ns, key, string(next), ts); err != nil {
-				return err
-			}
-		} else {
-			if _, err := t.exec(ctx, "UPDATE ext_state SET val = ?, updated = ? WHERE ns = ? AND k = ?",
-				string(next), ts, ns, key); err != nil {
-				return err
-			}
-		}
-		t.emit(store.Event{Kind: store.EvState, Name: ns})
 		out = slices.Clone(next)
 		return nil
 	})

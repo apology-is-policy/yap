@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -256,6 +257,41 @@ func TestPostgres(t *testing.T) {
 	storetest.Run(t, storetest.Factory{
 		New:     func(t *testing.T) store.Store { return open(t, fresh(t)) },
 		Replica: func(t *testing.T, s store.Store) store.Store { return open(t, dsns[s]) },
+	})
+	t.Run("StateCreation", func(t *testing.T) {
+		dsn := fresh(t)
+		a, b := open(t, dsn), open(t, dsn)
+		defer a.Close()
+		defer b.Close()
+		// At READ COMMITTED even an absent key must stay reserved until
+		// the first callback's decision commits. A different key is free.
+		write := func([]byte) ([]byte, error) { return []byte("second"), nil }
+		_, err := a.UpdateState(t.Context(), "test", "new", time.Now(), func(cur []byte) ([]byte, error) {
+			if cur != nil {
+				return nil, fmt.Errorf("unexpected existing value %q", cur)
+			}
+			if _, err := b.UpdateState(t.Context(), "test", "other", time.Now(), write); err != nil {
+				return nil, err
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+			defer cancel()
+			_, err := b.UpdateState(ctx, "test", "new", time.Now(), write)
+			if err == nil || ctx.Err() == nil {
+				return nil, fmt.Errorf("second writer should wait for the first, got %v", err)
+			}
+			return []byte("first"), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.UpdateState(t.Context(), "test", "new", time.Now(), func(cur []byte) ([]byte, error) {
+			if string(cur) != "first" {
+				return nil, fmt.Errorf("second writer got %q", cur)
+			}
+			return write(cur)
+		}); err != nil {
+			t.Fatal(err)
+		}
 	})
 	// Postgres without NOTIFY: events through the events table, schema
 	// statements outside transactions.
