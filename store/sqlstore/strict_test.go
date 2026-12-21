@@ -22,14 +22,14 @@ import (
 //
 //   - RowsAffected fails. Some databases count the rows of a whole
 //     transaction, not of one statement.
-//   - Statements with ON CONFLICT, RETURNING, FOR UPDATE and similar
+//   - Statements with ALTER TABLE, ON CONFLICT, RETURNING, FOR UPDATE and similar
 //     extensions fail. Some databases lack them, or drop an ON CONFLICT DO
 //     NOTHING at COMMIT.
 //   - Prepared statements fail: sqlstore runs none, so every statement
 //     passes through the checks above.
 //
 // With an isolation level, every transaction runs at that level.
-var unsupported = regexp.MustCompile(`(?i)\bON\s+CONFLICT\b|\bRETURNING\b|\bFOR\s+(UPDATE|SHARE|NO\s+KEY|KEY)\b|` +
+var unsupported = regexp.MustCompile(`(?i)\bALTER\s+TABLE\b|\bON\s+CONFLICT\b|\bRETURNING\b|\bFOR\s+(UPDATE|SHARE|NO\s+KEY|KEY)\b|` +
 	`\bINSERT\s+OR\b|\bREPLACE\s+INTO\b|\bON\s+DUPLICATE\b|\bMERGE\b|\bUPSERT\b|_advisory_|\bchanges\s*\(|\blast_insert_rowid\b|\blastval\b`)
 
 var errNoCounts = errors.New("strict: row counts are not available")

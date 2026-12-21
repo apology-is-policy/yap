@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -141,12 +142,15 @@ func TestSQLiteReopen(t *testing.T) {
 	}
 	s.Close()
 
-	// Simulate a pre-v0.4 database whose reply rows still have thread_root = 0.
+	// Simulate the preview schema with its old backfill marker.
 	rawDB, err := sqlstore.OpenSQLite(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rawDB.ExecContext(t.Context(), "UPDATE messages SET thread_root = 0; DELETE FROM meta WHERE k = 'thread_backfill'"); err != nil {
+	if _, err := rawDB.ExecContext(t.Context(), `DROP TABLE message_threads;
+		DELETE FROM meta WHERE k = 'message_threads';
+		UPDATE meta SET v = '31' WHERE k = 'schema';
+		INSERT INTO meta (k, v) VALUES ('thread_backfill', '1')`); err != nil {
 		t.Fatal(err)
 	}
 	rawDB.Close()
@@ -162,6 +166,41 @@ func TestSQLiteReopen(t *testing.T) {
 	th, err := s.Thread(t.Context(), r.ID, m1.Message.ID)
 	if err != nil || len(th) != 3 {
 		t.Fatalf("backfilled Thread = %+v, %v", th, err)
+	}
+}
+
+func TestTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "yap.db")
+	s, err := sqlstore.Open(t.Context(), "sqlite:"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	db, err := sqlstore.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var want []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	got := sqlstore.Tables()
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("Tables = %v, want %v", got, want)
 	}
 }
 

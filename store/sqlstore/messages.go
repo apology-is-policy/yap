@@ -12,7 +12,9 @@ import (
 	"github.com/apology-is-policy/yap/store"
 )
 
-const msgCols = "m.id, m.conv, m.seq, m.author, m.person, m.body, m.reply_to, m.thread_root, m.posted"
+const msgCols = "m.id, m.conv, m.seq, m.author, m.person, m.body, m.reply_to, COALESCE(mt.root, 0), m.posted"
+const threadJoin = " LEFT JOIN message_threads mt ON mt.msg = m.id AND mt.conv = m.conv"
+const selectMessages = "SELECT " + msgCols + " FROM messages m" + threadJoin
 
 func scanMsg(sc interface{ Scan(...any) error }, extra ...any) (store.Message, error) {
 	var m store.Message
@@ -80,17 +82,10 @@ func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended,
 		}
 		var threadRoot int64
 		if m.ReplyTo != 0 {
-			var parentRoot int64
-			err := t.row(ctx, "SELECT thread_root FROM messages WHERE id = ? AND conv = ?", m.ReplyTo, m.Conv).Scan(&parentRoot)
+			err := t.row(ctx, "SELECT COALESCE(mt.root, m.id) FROM messages m"+threadJoin+
+				" WHERE m.id = ? AND m.conv = ?", m.ReplyTo, m.Conv).Scan(&threadRoot)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
-			}
-			if err == nil {
-				if parentRoot != 0 {
-					threadRoot = parentRoot
-				} else {
-					threadRoot = m.ReplyTo
-				}
 			}
 		}
 		id, err := t.nextID(ctx, "msg")
@@ -98,10 +93,15 @@ func (s *Store) Append(ctx context.Context, m store.NewMessage) (store.Appended,
 			return err
 		}
 		at := ms(m.At)
-		if _, err := t.exec(ctx, `INSERT INTO messages (id, conv, seq, author, person, body, reply_to, thread_root, idem, posted)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, m.Conv, seq, m.Author, m.Person, m.Text, m.ReplyTo, threadRoot, m.IdemKey, at); err != nil {
+		if _, err := t.exec(ctx, `INSERT INTO messages (id, conv, seq, author, person, body, reply_to, idem, posted)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, m.Conv, seq, m.Author, m.Person, m.Text, m.ReplyTo, m.IdemKey, at); err != nil {
 			return err
+		}
+		if threadRoot != 0 {
+			if _, err := t.exec(ctx, insertThread, m.Conv, id, threadRoot); err != nil {
+				return err
+			}
 		}
 		out.Message = store.Message{ID: id, Conv: m.Conv, Seq: seq, Author: m.Author, Person: m.Person,
 			Text: m.Text, ReplyTo: m.ReplyTo, ThreadRoot: threadRoot, At: fromMS(at)}
@@ -141,11 +141,11 @@ func (t *txn) duplicate(ctx context.Context, m store.NewMessage) (store.Message,
 	var err error
 	switch {
 	case m.IdemKey != "":
-		rows, err = t.s.msgs(ctx, t, "SELECT "+msgCols+` FROM messages m
+		rows, err = t.s.msgs(ctx, t, selectMessages+`
 			WHERE m.person = ? AND m.idem = ? AND m.posted >= ? ORDER BY m.id DESC LIMIT 1`,
 			m.Person, m.IdemKey, ms(m.At.Add(-m.IdemWindow)))
 	case m.DupWindow > 0:
-		rows, err = t.s.msgs(ctx, t, "SELECT "+msgCols+` FROM messages m
+		rows, err = t.s.msgs(ctx, t, selectMessages+`
 			WHERE m.author = ? AND m.posted >= ? AND m.conv = ? AND m.reply_to = ? AND m.body = ?
 			ORDER BY m.id DESC LIMIT 1`,
 			m.Author, ms(m.At.Add(-m.DupWindow)), m.Conv, m.ReplyTo, m.Text)
@@ -204,13 +204,13 @@ func short(d time.Duration) string {
 
 // Message implements store.Store.
 func (s *Store) Message(ctx context.Context, id int64) (store.Message, error) {
-	m, err := scanMsg(s.row(ctx, "SELECT "+msgCols+" FROM messages m WHERE m.id = ?", id))
+	m, err := scanMsg(s.row(ctx, selectMessages+" WHERE m.id = ?", id))
 	return m, notFound(err)
 }
 
 // Messages implements store.Store.
 func (s *Store) Messages(ctx context.Context, conv, afterID, beforeID int64, limit int, newest bool) ([]store.Message, error) {
-	q := "SELECT " + msgCols + " FROM messages m WHERE m.conv = ? AND m.id > ?"
+	q := selectMessages + " WHERE m.conv = ? AND m.id > ?"
 	args := []any{conv, afterID}
 	if beforeID > 0 {
 		q += " AND m.id < ?"
@@ -230,16 +230,22 @@ func (s *Store) Messages(ctx context.Context, conv, afterID, beforeID int64, lim
 
 // Thread implements store.Store.
 func (s *Store) Thread(ctx context.Context, conv, msgID int64) ([]store.Message, error) {
-	m, err := scanMsg(s.row(ctx, "SELECT "+msgCols+" FROM messages m WHERE m.id = ? AND m.conv = ?", msgID, conv))
+	// Fetch the root first, then use the (conv, root, msg) index to
+	// enumerate only the replies, even in a very large conversation.
+	root, err := scanMsg(s.row(ctx, selectMessages+`
+		WHERE m.conv = ? AND m.id = COALESCE(
+			(SELECT root FROM message_threads WHERE conv = ? AND msg = ?), ?)`,
+		conv, conv, msgID, msgID))
 	if err != nil {
 		return nil, notFound(err)
 	}
-	root := m.ID
-	if m.ThreadRoot != 0 {
-		root = m.ThreadRoot
+	replies, err := s.msgs(ctx, s, "SELECT "+msgCols+` FROM message_threads mt
+		JOIN messages m ON m.id = mt.msg AND m.conv = mt.conv
+		WHERE mt.conv = ? AND mt.root = ? ORDER BY mt.msg`, conv, root.ID)
+	if err != nil {
+		return nil, err
 	}
-	return s.msgs(ctx, s, "SELECT "+msgCols+` FROM messages m
-		WHERE m.conv = ? AND (m.id = ? OR m.thread_root = ?) ORDER BY m.seq ASC`, conv, root, root)
+	return append([]store.Message{root}, replies...), nil
 }
 
 // ThreadCounts implements store.Store.
@@ -256,8 +262,8 @@ func (s *Store) ThreadCounts(ctx context.Context, conv int64, roots []int64) (ma
 		for _, id := range chunk {
 			args = append(args, id)
 		}
-		rows, err := s.query(ctx, "SELECT thread_root, count(*) FROM messages WHERE conv = ? AND thread_root IN ("+
-			placeholders(len(chunk))+") GROUP BY thread_root", args...)
+		rows, err := s.query(ctx, "SELECT root, count(*) FROM message_threads WHERE conv = ? AND root IN ("+
+			placeholders(len(chunk))+") GROUP BY root", args...)
 		if err != nil {
 			return nil, err
 		}
@@ -294,7 +300,7 @@ func (s *Store) SearchMessages(ctx context.Context, sq store.Search) ([]store.Me
 
 		var b strings.Builder
 		args := make([]any, 0, len(chunk)+len(sq.Terms)+3)
-		b.WriteString("SELECT " + msgCols + " FROM messages m WHERE m.conv IN (" + placeholders(len(chunk)) + ")")
+		b.WriteString(selectMessages + " WHERE m.conv IN (" + placeholders(len(chunk)) + ")")
 		for _, cid := range chunk {
 			args = append(args, cid)
 		}
@@ -386,7 +392,7 @@ func (s *Store) UnpinMessage(ctx context.Context, conv, msgID int64) error {
 // PinnedMessages implements store.Store.
 func (s *Store) PinnedMessages(ctx context.Context, conv int64) ([]store.Pin, error) {
 	rows, err := s.query(ctx, "SELECT "+msgCols+`, p.pinned_by, p.pinned_at
-		FROM pins p JOIN messages m ON m.id = p.msg
+		FROM pins p JOIN messages m ON m.id = p.msg`+threadJoin+`
 		WHERE p.conv = ? ORDER BY m.seq ASC`, conv)
 	if err != nil {
 		return nil, err
@@ -426,7 +432,7 @@ func (s *Store) PinCounts(ctx context.Context) (map[int64]int, error) {
 
 // PendingNotices implements store.Store.
 func (s *Store) PendingNotices(ctx context.Context, name string, limit int) ([]store.NoticeMessage, error) {
-	rows, err := s.query(ctx, "SELECT "+msgCols+`, n.kind FROM notices n JOIN messages m ON m.id = n.msg
+	rows, err := s.query(ctx, "SELECT "+msgCols+`, n.kind FROM notices n JOIN messages m ON m.id = n.msg`+threadJoin+`
 		WHERE n.name = ? AND n.acked = 0 ORDER BY n.msg LIMIT ?`, name, limit)
 	if err != nil {
 		return nil, err
@@ -445,7 +451,7 @@ func (s *Store) PendingNotices(ctx context.Context, name string, limit int) ([]s
 
 // Unread implements store.Store.
 func (s *Store) Unread(ctx context.Context, name string, conv, afterSeq int64, limit int) ([]store.Message, error) {
-	return s.msgs(ctx, s, "SELECT "+msgCols+` FROM messages m
+	return s.msgs(ctx, s, selectMessages+`
 		WHERE m.conv = ? AND m.seq > ?
 		AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.name = ? AND n.msg = m.id AND n.acked = 1)
 		ORDER BY m.seq LIMIT ?`, conv, afterSeq, name, limit)

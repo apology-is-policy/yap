@@ -158,8 +158,9 @@ var schema = []string{
   updated {{INT}} NOT NULL,
   PRIMARY KEY (ns, k)
 )`,
-	`ALTER TABLE messages ADD COLUMN thread_root {{INT}} NOT NULL DEFAULT 0`,
-	`CREATE INDEX messages_thread ON messages (conv, thread_root, seq)`,
+	// Reserve the two positions used by the preview's inline thread
+	// column and index. Existing installations can leave both unused.
+	"", "",
 	`CREATE TABLE pins (
   conv      {{INT}} NOT NULL,
   msg       {{INT}} NOT NULL,
@@ -168,6 +169,24 @@ var schema = []string{
   PRIMARY KEY (conv, msg)
 )`,
 	`CREATE INDEX pins_conv ON pins (conv, pinned_at)`,
+	`CREATE TABLE message_threads (
+  conv {{INT}} NOT NULL,
+  msg  {{INT}} PRIMARY KEY,
+  root {{INT}} NOT NULL
+)`,
+	`CREATE INDEX message_threads_root ON message_threads (conv, root, msg)`,
+}
+
+// Tables returns a fresh list of all tables managed by sqlstore, including
+// the schema metadata table, in creation order.
+func Tables() []string {
+	names := []string{"meta"}
+	for _, stmt := range schema {
+		if rest, ok := strings.CutPrefix(stmt, "CREATE TABLE "); ok {
+			names = append(names, strings.Fields(rest)[0])
+		}
+	}
+	return names
 }
 
 func (s *Store) types(stmt string) string {
@@ -200,6 +219,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	for i := done; i < len(schema); i++ {
 		stmt := s.types(schema[i])
+		if stmt == "" {
+			continue // reserved preview position
+		}
 		if !s.d.DDLInTransaction {
 			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("schema statement %d: %w", i+1, err)
@@ -225,42 +247,40 @@ func (s *Store) migrate(ctx context.Context) error {
 	return s.backfillThreads(ctx)
 }
 
-// backfillThreads populates thread_root for reply rows written before schema
-// statement 28, once per database under the schema lock.
+const insertThread = "INSERT INTO message_threads (conv, msg, root) VALUES (?, ?, ?)"
+
+// backfillThreads runs once under the schema lock. Replies always follow
+// their parent in ID order, so only earlier replies need to stay in memory.
+// Use a new marker even if the preview already filled its inline column.
 func (s *Store) backfillThreads(ctx context.Context) error {
 	var done string
-	err := s.row(ctx, "SELECT v FROM meta WHERE k = 'thread_backfill'").Scan(&done)
+	err := s.row(ctx, "SELECT v FROM meta WHERE k = 'message_threads'").Scan(&done)
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("thread backfill check: %w", err)
 	}
-	rows, err := s.query(ctx, "SELECT id, conv, reply_to, thread_root FROM messages ORDER BY id ASC")
+	rows, err := s.query(ctx, `SELECT m.conv, m.id, m.reply_to FROM messages m
+		JOIN messages p ON p.id = m.reply_to AND p.conv = m.conv
+		WHERE m.reply_to <> 0 ORDER BY m.id`)
 	if err != nil {
 		return fmt.Errorf("thread backfill read: %w", err)
 	}
-	type item struct{ id, root int64 }
-	convOf := map[int64]int64{}
-	rootOf := map[int64]int64{}
-	var updates []item
+	type reply struct{ conv, id, root int64 }
+	var replies []reply
+	roots := make(map[int64]int64)
 	for rows.Next() {
-		var id, conv, replyTo, curRoot int64
-		if err := rows.Scan(&id, &conv, &replyTo, &curRoot); err != nil {
+		var r reply
+		if err := rows.Scan(&r.conv, &r.id, &r.root); err != nil {
 			rows.Close()
 			return err
 		}
-		convOf[id] = conv
-		root := curRoot
-		if root == 0 && replyTo != 0 && convOf[replyTo] == conv {
-			if r := rootOf[replyTo]; r != 0 {
-				root = r
-			} else {
-				root = replyTo
-			}
-			updates = append(updates, item{id: id, root: root})
+		if root := roots[r.root]; root != 0 {
+			r.root = root
 		}
-		rootOf[id] = root
+		roots[r.id] = r.root
+		replies = append(replies, r)
 	}
 	if err := rows.Close(); err != nil {
 		return err
@@ -269,18 +289,12 @@ func (s *Store) backfillThreads(ctx context.Context) error {
 		return err
 	}
 	return s.tx(ctx, func(t *txn) error {
-		var v string
-		if err := t.row(ctx, "SELECT v FROM meta WHERE k = 'thread_backfill'").Scan(&v); err == nil {
-			return nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		for _, u := range updates {
-			if _, err := t.exec(ctx, "UPDATE messages SET thread_root = ? WHERE id = ?", u.root, u.id); err != nil {
+		for _, r := range replies {
+			if _, err := t.exec(ctx, insertThread, r.conv, r.id, r.root); err != nil {
 				return err
 			}
 		}
-		_, err := t.exec(ctx, "INSERT INTO meta (k, v) VALUES ('thread_backfill', '1')")
+		_, err := t.exec(ctx, "INSERT INTO meta (k, v) VALUES ('message_threads', '1')")
 		return err
 	})
 }
