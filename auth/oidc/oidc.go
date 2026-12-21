@@ -99,11 +99,10 @@ type Provider struct {
 
 	fetching sync.Mutex // held while the keys are fetched
 	mu       sync.Mutex // guards the fields below
-	jwksURL  string
-	keys     []key     // the keys last fetched
-	fetched  time.Time // when the keys were last fetched
-	tried    time.Time // when they were last asked for
-	err      error     // what went wrong then
+	keys     []key      // the keys last fetched
+	fetched  time.Time  // when the keys were last fetched
+	tried    time.Time  // when they were last asked for
+	err      error      // what went wrong then
 }
 
 // FromEnv reads the settings from YAP_OIDC_* environment variables.
@@ -154,7 +153,7 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 10 * time.Second}
 	}
-	p := &Provider{cfg: cfg, now: time.Now, jwksURL: cfg.JWKSURL}
+	p := &Provider{cfg: cfg, now: time.Now}
 	if cfg.ClientID != "" {
 		login, err := newBrowserLogin(cfg)
 		if err != nil {
@@ -420,7 +419,7 @@ func (p *Provider) refresh(ctx context.Context) ([]key, error) {
 		defer p.mu.Unlock()
 		return p.keys, p.err
 	}
-	jwksURL := p.jwksURL
+	jwksURL := p.cfg.JWKSURL
 	p.mu.Unlock()
 
 	// A client that goes away does not cut the fetch short for everyone
@@ -429,8 +428,8 @@ func (p *Provider) refresh(ctx context.Context) ([]key, error) {
 	defer cancel()
 	var keys []key
 	var err error
+	var doc *discovery
 	if jwksURL == "" {
-		var doc *discovery
 		doc, err = p.discover(ctx)
 		if err == nil {
 			jwksURL = doc.JWKSURI
@@ -438,13 +437,21 @@ func (p *Provider) refresh(ctx context.Context) ([]key, error) {
 	}
 	if err == nil {
 		keys, err = p.fetchKeys(ctx, jwksURL)
+		if err != nil && doc != nil {
+			// A stale discovery URL must not survive a failed key fetch.
+			p.discovering.Lock()
+			if p.doc == doc {
+				p.doc = nil
+			}
+			p.discovering.Unlock()
+		}
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tried, p.err = p.now(), err
 	if err == nil {
-		p.jwksURL, p.keys, p.fetched = jwksURL, keys, p.tried
+		p.keys, p.fetched = keys, p.tried
 	}
 	return p.keys, p.err
 }
@@ -503,8 +510,12 @@ func (p *Provider) discover(ctx context.Context) (*discovery, error) {
 			return nil, err
 		}
 	}
-	p.doc = &doc
-	return p.doc, nil
+	// A partial document may suffice for API tokens. Retry discovery on
+	// the next request if browser sign-in needs endpoints we didn't get.
+	if p.login == nil || doc.browserEndpointsOK() {
+		p.doc = &doc
+	}
+	return &doc, nil
 }
 
 type jwk struct {

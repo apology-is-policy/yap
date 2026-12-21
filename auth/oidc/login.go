@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	stateCookie   = "yap_oidc_state"
+	statePrefix   = "yap_oidc_state_"
 	sessionCookie = "yap_oidc_session"
 	stateTTL      = 10 * time.Minute
 )
@@ -71,7 +71,7 @@ func newBrowserLogin(cfg Config) (*browserLogin, error) {
 
 func (l *browserLogin) cookie(name string) *http.Cookie {
 	path := "/"
-	if name == stateCookie {
+	if strings.HasPrefix(name, statePrefix) {
 		path = "/login/"
 	}
 	return &http.Cookie{Name: name, Path: path, HttpOnly: true, Secure: l.secure, SameSite: http.SameSiteLaxMode, MaxAge: -1}
@@ -134,7 +134,7 @@ func (p *Provider) LoginHandler() http.Handler {
 	mux.HandleFunc("GET /login/callback", p.callback)
 	mux.HandleFunc("POST /login/out", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, p.login.cookie(sessionCookie))
-		http.SetCookie(w, p.login.cookie(stateCookie))
+		p.login.trimStates(w, r, 0)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		io.WriteString(w, `<!doctype html><title>Signed out of Yap</title><p>Signed out of Yap. <a href="/login/">Sign in again</a></p>`)
 	})
@@ -152,15 +152,37 @@ func randomValue() string {
 	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
+// Separate short-lived cookies let several tabs sign in concurrently.
+// Limit abandoned sign-ins so they cannot fill the browser's cookie jar.
+func (l *browserLogin) trimStates(w http.ResponseWriter, r *http.Request, keep int) {
+	cookies := r.Cookies()
+	for i := len(cookies) - 1; i >= 0; i-- {
+		name := cookies[i].Name
+		if !strings.HasPrefix(name, statePrefix) {
+			continue
+		}
+		if keep > 0 {
+			keep--
+			continue
+		}
+		http.SetCookie(w, l.cookie(name))
+	}
+}
+
+func (d *discovery) browserEndpointsOK() bool {
+	return checkURL("authorization endpoint", d.Authorization) == nil && checkURL("token endpoint", d.Token) == nil
+}
+
 func (p *Provider) startLogin(w http.ResponseWriter, r *http.Request) {
 	doc, err := p.discover(r.Context())
-	if err != nil || checkURL("authorization endpoint", doc.Authorization) != nil || checkURL("token endpoint", doc.Token) != nil {
+	if err != nil || !doc.browserEndpointsOK() {
 		http.Error(w, "Sign-in service unavailable.", http.StatusServiceUnavailable)
 		return
 	}
 	st := loginState{State: randomValue(), Nonce: randomValue(), Verifier: randomValue(),
 		Next: auth.SafeNext(r.URL.Query().Get("next")), Expires: p.now().Add(stateTTL)}
-	if !p.login.write(w, stateCookie, st, stateTTL) {
+	p.login.trimStates(w, r, 3)
+	if !p.login.write(w, statePrefix+st.State, st, stateTTL) {
 		http.Error(w, "Sign-in destination is too long.", http.StatusBadRequest)
 		return
 	}
@@ -182,12 +204,13 @@ func (p *Provider) startLogin(w http.ResponseWriter, r *http.Request) {
 func (p *Provider) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var st loginState
-	if !p.login.read(r, stateCookie, &st) || !p.now().Before(st.Expires) ||
+	name := statePrefix + q.Get("state")
+	if !p.login.read(r, name, &st) || !p.now().Before(st.Expires) ||
 		len(q["state"]) != 1 || q.Get("state") != st.State {
 		http.Error(w, "Invalid or expired sign-in. Please start again.", http.StatusBadRequest)
 		return
 	}
-	http.SetCookie(w, p.login.cookie(stateCookie))
+	http.SetCookie(w, p.login.cookie(name))
 	if q.Has("error") || len(q["code"]) != 1 || q.Get("code") == "" ||
 		(q.Has("iss") && q.Get("iss") != p.cfg.Issuer) {
 		http.Error(w, "Sign-in declined.", http.StatusUnauthorized)

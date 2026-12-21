@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -213,5 +214,60 @@ func TestBrowserSettings(t *testing.T) {
 	}
 	if p.login.write(httptest.NewRecorder(), sessionCookie, auth.Identity{Groups: []string{strings.Repeat("x", 5000)}}, time.Hour) {
 		t.Fatal("oversized session")
+	}
+}
+
+func TestDiscoveryRecoveryAndConcurrentTabs(t *testing.T) {
+	var calls atomic.Int32
+	is := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		iss := "http://" + r.Host
+		doc := map[string]string{"issuer": iss, "jwks_uri": iss + "/keys"}
+		if calls.Add(1) > 1 {
+			doc["authorization_endpoint"] = iss + "/authorize"
+			doc["token_endpoint"] = iss + "/token"
+		}
+		json.NewEncoder(w).Encode(doc)
+	}))
+	defer is.Close()
+	const origin = "https://yap.example"
+	p, err := New(Config{Issuer: is.URL, ClientID: "web", CookieSecret: randomValue(), PublicURL: origin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := p.LoginHandler()
+	jar, _ := cookiejar.New(nil)
+	request := func(path string, want int) *http.Response {
+		t.Helper()
+		r := httptest.NewRequest("GET", origin+path, nil)
+		for _, c := range jar.Cookies(r.URL) {
+			r.AddCookie(c)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s: %d want %d", path, w.Code, want)
+		}
+		res := w.Result()
+		jar.SetCookies(r.URL, res.Cookies())
+		return res
+	}
+	request("/login/", 503)
+	var states []string
+	for range 2 {
+		u, err := request("/login/", 303).Location()
+		if err != nil {
+			t.Fatal(err)
+		}
+		states = append(states, u.Query().Get("state"))
+	}
+	// Finish the second tab first. An issuer refusal (401) must consume
+	// only its own state. Missing or already consumed state gives 400.
+	for _, state := range []string{states[1], states[0]} {
+		path := "/login/callback?error=access_denied&state=" + state
+		request(path, 401)
+		request(path, 400)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("discovery requests: %d", calls.Load())
 	}
 }

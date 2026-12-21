@@ -104,3 +104,44 @@ func TestLoginRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestSignInOnlyOnNavigation(t *testing.T) {
+	e := newEnv(t, basePolicy)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, tc := range []struct{ method, path, header, value string }{
+		{"GET", "/events", "", ""}, {"GET", "/older", "", ""},
+		{"GET", "/r/general/t/1", "X-Yap-Fragment", "1"},
+		{"GET", "/", "X-Yap-Fragment", "1"},
+		{"POST", "/r/general/post", "X-Yap-Fetch", "1"},
+		{"GET", "/", "Authorization", "Bearer invalid"},
+	} {
+		req, err := http.NewRequest(tc.method, e.url+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.header != "" {
+			req.Header.Set(tc.header, tc.value)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 401 || res.Header.Get("Location") != "" {
+			t.Errorf("%s %s: %s", tc.method, tc.path, res.Status)
+		}
+		if tc.header == "X-Yap-Fetch" && !strings.HasPrefix(res.Header.Get("Content-Type"), "text/plain") {
+			t.Error("composer received HTML")
+		}
+	}
+}
+
+func TestStreamExpiry(t *testing.T) {
+	base := newEnv(t, basePolicy)
+	start := time.Now()
+	prov := &cookieProvider{expiry: start.Add(100 * time.Millisecond)}
+	e := newEnvWith(t, base.st, prov, basePolicy, func(c *server.Config) { c.Now = func() time.Time { return start } })
+	client := &http.Client{Transport: bearer{"test"}, Timeout: 3 * time.Second}
+	lines := stream(t, &browser{t: t, e: e, c: client}, "/events")
+	awaitLine(t, lines, "event: expired")
+}

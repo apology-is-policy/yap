@@ -688,6 +688,17 @@
         if (es.readyState === EventSource.CLOSED) say('down', 'Offline · reload');
         else say('wait', 'Reconnecting');
       };
+      es.addEventListener('expired', () => {
+        es.close();
+        say('down', 'Session expired · sign in again');
+        const link = document.createElement('a');
+        link.href = location.href;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'Sign in again in a new tab';
+        link.className = 'err';
+        document.querySelector('main')?.prepend(link);
+      });
       es.addEventListener('message', (e) => onMessage(e.data));
       es.addEventListener('activity', (e) => {
         const [c, seq] = e.data.split(' ');

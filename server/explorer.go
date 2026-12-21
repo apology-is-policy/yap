@@ -130,8 +130,15 @@ func (s *Server) browser(h func(http.ResponseWriter, *http.Request, *viewer)) ht
 		c, err := s.identify(r)
 		switch {
 		case errors.Is(err, auth.ErrUnauthenticated):
-			if s.hasLogin && r.Method == http.MethodGet && r.URL.Path != "/events" {
-				http.Redirect(w, r, "/login/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+			if s.hasLogin && auth.BrowserRequest(r) {
+				// A redirect here would replace a live fragment with the
+				// login form or start OIDC in a background request.
+				if r.Method == http.MethodGet && r.URL.Path != "/events" && r.URL.Path != "/older" &&
+					r.Header.Get("X-Yap-Fragment") == "" && r.Header.Get("X-Yap-Fetch") == "" {
+					http.Redirect(w, r, "/login/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+				} else {
+					http.Error(w, "Session expired. Sign in again in another tab, then retry.", http.StatusUnauthorized)
+				}
 				return
 			}
 			if ch, ok := s.cfg.Auth.(auth.Challenger); ok {
@@ -1317,12 +1324,22 @@ func (s *Server) xEvents(w http.ResponseWriter, r *http.Request, v *viewer) {
 	if send() != nil {
 		return
 	}
+	var expired <-chan time.Time
+	if !v.id.Expires.IsZero() {
+		timer := time.NewTimer(v.id.Expires.Sub(s.now()))
+		defer timer.Stop()
+		expired = timer.C
+	}
 	tick := time.NewTicker(heartbeat)
 	defer tick.Stop()
 	for {
 		var err error
 		select {
 		case <-ctx.Done():
+			return
+		case <-expired:
+			fmt.Fprint(w, "event: expired\ndata: sign-in\n\n")
+			rc.Flush()
 			return
 		case <-tick.C:
 			clear(seen)

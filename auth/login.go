@@ -24,6 +24,8 @@ func SafeNext(next string) string {
 // value uses the yap_token cookie and a generic error message.
 type TokenLogin struct {
 	CookieName, InvalidMessage string
+	// Secure always sets Secure, including behind a TLS-terminating proxy.
+	Secure bool
 }
 
 func (l TokenLogin) name() string {
@@ -78,7 +80,7 @@ func (l TokenLogin) Handler(p Provider) http.Handler {
 	cookie := func(r *http.Request, token string, age int) *http.Cookie {
 		return &http.Cookie{Name: l.name(), Value: token, Path: "/", HttpOnly: true,
 			SameSite: http.SameSiteLaxMode, MaxAge: age,
-			Secure: r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")}
+			Secure: l.Secure || r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")}
 	}
 	mux.HandleFunc("GET /login/{$}", func(w http.ResponseWriter, r *http.Request) {
 		page(w, r.URL.Query().Get("next"), "", http.StatusOK)
@@ -100,9 +102,10 @@ func (l TokenLogin) Handler(p Provider) http.Handler {
 			return
 		}
 		if !id.Expires.IsZero() {
+			c.Expires = id.Expires
 			c.MaxAge = min(c.MaxAge, int(time.Until(id.Expires)/time.Second))
 		}
-		if err != nil || c.MaxAge <= 0 {
+		if err != nil || c.MaxAge <= 0 || len(c.String()) > 4096 {
 			message := l.InvalidMessage
 			if message == "" {
 				message = "That token is invalid or expired."
