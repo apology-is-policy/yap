@@ -275,3 +275,54 @@ func TestParseSpecs(t *testing.T) {
 		t.Error("invalid bay name accepted")
 	}
 }
+
+func TestBaysQueueDropForms(t *testing.T) {
+	h := newHarness(t, bays.Config{Bays: []bays.Spec{{Name: "mac"}, {Name: "qemu"}}})
+	alice := h.session("tok-alice-0123456789")
+	bob := h.session("tok-bob-000123456789")
+	for _, bay := range []string{"mac", "qemu"} {
+		for _, who := range []struct {
+			client      *mcp.ClientSession
+			agent, want string
+		}{
+			{alice, "holder", "HELD:"},
+			{bob, "wait-" + bay, "QUEUED #1"},
+		} {
+			out, failed := h.call(who.client, "bay_hold", map[string]any{
+				"me": who.agent, "bay": bay, "reason": "build", "wait_seconds": 0,
+			})
+			if failed || !strings.Contains(out, who.want) {
+				t.Fatalf("%s on %s: %s", who.agent, bay, out)
+			}
+		}
+	}
+
+	// Both an operator and the waiter's owner can drop queue entries.
+	// Exercise the initial page and the fragment used for live refreshes.
+	for _, tc := range []struct{ token, fragment string }{
+		{"tok-alice-0123456789", ""},
+		{"tok-bob-000123456789", "1"},
+	} {
+		client := &http.Client{Transport: bearer(tc.token)}
+		req, err := http.NewRequest("GET", h.url+"/x/bays", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Yap-Fragment", tc.fragment)
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /x/bays: %d, %v", res.StatusCode, err)
+		}
+		for _, bay := range []string{"mac", "qemu"} {
+			want := `action="/x/bays/drop"><input type="hidden" name="bay" value="` + bay + `"><input type="hidden" name="agent" value="wait-` + bay + `">`
+			if strings.Count(string(body), want) != 1 {
+				t.Errorf("expected one drop form for wait-%s in %s", bay, bay)
+			}
+		}
+	}
+}

@@ -132,7 +132,7 @@ type bayView struct {
 
 var baysTmpl = template.Must(template.New("bays").Parse(`
 {{define "page"}}
-{{if .Bays}}{{range .Bays}}
+{{if .Bays}}{{range $bay := .Bays}}
 <section class="card bay-card" id="bay-{{.Name}}">
   <div class="bay-head">
     <span class="bay-dot {{.StateClass}}" aria-hidden="true"></span>
@@ -169,7 +169,7 @@ var baysTmpl = template.Must(template.New("bays").Parse(`
         {{if .Offered}}<span class="tag offered">{{.Offered}}</span>{{end}}
         <span class="ex">{{.Reason}}</span>
         <span class="n">waiting {{.Waiting}}</span>
-        {{if .CanDrop}}<form method="post" action="/x/bays/drop"><input type="hidden" name="bay" value="{{$.Name}}"><input type="hidden" name="agent" value="{{.Agent}}"><button class="btn">Drop</button></form>{{end}}
+        {{if .CanDrop}}<form method="post" action="/x/bays/drop"><input type="hidden" name="bay" value="{{$bay.Name}}"><input type="hidden" name="agent" value="{{.Agent}}"><button class="btn">Drop</button></form>{{end}}
       </li>{{end}}
     </ul>
   </div>
