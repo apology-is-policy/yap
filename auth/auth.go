@@ -68,7 +68,7 @@ type ResourceMetadata interface {
 }
 
 // Login serves /login/ for browser sign-in, such as an SSO redirect and its
-// callback.
+// callback. LoginHandler returns nil when browser sign-in is disabled.
 type Login interface {
 	LoginHandler() http.Handler
 }

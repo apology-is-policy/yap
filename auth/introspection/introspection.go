@@ -12,6 +12,7 @@
 //	YAP_INTROSPECTION_ID_CLAIM       the member with a stable, never reused key: sub
 //	YAP_INTROSPECTION_USER_CLAIM     the member with the username: username
 //	YAP_INTROSPECTION_GROUPS_CLAIM   the member with the groups: groups
+//	YAP_INTROSPECTION_TOKEN_LOGIN    enable the browser token form (true or false)
 //
 // A member can also be a dotted path into nested objects. Every identity
 // counts as a person.
@@ -26,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +47,8 @@ type Config struct {
 	// The members of the answer that give the identity, by default sub,
 	// username, name and groups.
 	IDClaim, UserClaim, NameClaim, GroupsClaim string
+	// TokenLogin enables the browser token form.
+	TokenLogin bool
 	// Client asks the endpoint. By default it times out after 10 seconds.
 	Client *http.Client
 }
@@ -57,7 +61,15 @@ type Provider struct {
 
 // FromEnv reads the settings from YAP_INTROSPECTION_* environment variables.
 func FromEnv() (*Provider, error) {
+	login := false
+	if v := os.Getenv("YAP_INTROSPECTION_TOKEN_LOGIN"); v != "" {
+		var err error
+		if login, err = strconv.ParseBool(v); err != nil {
+			return nil, errors.New("YAP_INTROSPECTION_TOKEN_LOGIN must be true or false")
+		}
+	}
 	return New(Config{
+		TokenLogin:   login,
 		URL:          os.Getenv("YAP_INTROSPECTION_URL"),
 		ClientID:     os.Getenv("YAP_INTROSPECTION_CLIENT_ID"),
 		ClientSecret: os.Getenv("YAP_INTROSPECTION_CLIENT_SECRET"),
@@ -107,9 +119,32 @@ func unauthenticated(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", auth.ErrUnauthenticated, fmt.Sprintf(format, a...))
 }
 
+var login = auth.TokenLogin{CookieName: "yap_introspection"}
+
+// LoginHandler implements auth.Login.
+func (p *Provider) LoginHandler() http.Handler {
+	if !p.cfg.TokenLogin {
+		return nil
+	}
+	return login.Handler(p)
+}
+
+func (p *Provider) token(r *http.Request) (string, bool) {
+	if p.cfg.TokenLogin {
+		return login.Token(r)
+	}
+	return auth.Bearer(r)
+}
+
+// CacheKey implements auth.CacheKey.
+func (p *Provider) CacheKey(r *http.Request) string {
+	tok, _ := p.token(r)
+	return tok
+}
+
 // Authenticate implements auth.Provider.
 func (p *Provider) Authenticate(ctx context.Context, r *http.Request) (auth.Identity, error) {
-	tok, ok := auth.Bearer(r)
+	tok, ok := p.token(r)
 	if !ok {
 		return auth.Identity{}, auth.ErrUnauthenticated
 	}

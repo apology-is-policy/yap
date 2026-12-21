@@ -1289,3 +1289,30 @@ body.solo .brand { margin-bottom: 14px; }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }
 }
+
+/* Token sign-in */
+body.signin {
+  display: grid;
+  grid-template-rows: auto;
+  place-items: center;
+  min-height: 100dvh;
+  height: auto;
+  overflow: auto;
+  padding: 20px;
+}
+.signin main {
+  width: min(100%, 26rem);
+  background: var(--pane);
+  border: 1px solid var(--structure);
+  border-top: 2px solid var(--amber);
+  padding: clamp(20px, 5vw, 36px);
+}
+.signin .brand { color: var(--amber); font: 600 14px var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.signin h1 { margin: 20px 0 8px; font-size: 24px; font-weight: 600; }
+.signin p { margin: 0 0 20px; color: var(--secondary); }
+.signin [role=alert] { padding: 10px 12px; color: var(--text); background: var(--error-tint); border-left: 2px solid var(--error); }
+.signin form { display: grid; gap: 8px; }
+.signin input { background: var(--desktop); padding: 10px; font-family: var(--mono); border: 1px solid var(--structure); }
+.signin button { margin-top: 12px; padding: 10px; border: 0; background: var(--amber); color: var(--desktop); font-weight: 600; cursor: pointer; }
+.signin button:hover { background: var(--text); }
+.signin button:focus-visible { outline-offset: 3px; }

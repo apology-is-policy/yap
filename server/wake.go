@@ -175,7 +175,7 @@ func (s *Server) wakeSetup(me, client string) (string, error) {
    Its SHA-256 must be %[3]s.
 
 `, me, url, sum)
-	_, tokenless := s.cfg.Auth.(auth.Tokenless)
+	_, tokenless := auth.APIProvider(s.cfg.Auth).(auth.Tokenless)
 	tokenEnv := ""
 	if cmd := s.cfg.WakeTokenCmd; cmd != "" {
 		fmt.Fprintf(&b, `2. The script gets its token by running %s, which prints a bearer token for Yap. Your person must be signed in to it; the script asks it again for each new token and waits while it fails. It gets the command from YAP_TOKEN_CMD, set below.

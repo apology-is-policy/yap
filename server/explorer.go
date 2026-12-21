@@ -130,7 +130,7 @@ func (s *Server) browser(h func(http.ResponseWriter, *http.Request, *viewer)) ht
 		c, err := s.identify(r)
 		switch {
 		case errors.Is(err, auth.ErrUnauthenticated):
-			if _, ok := s.cfg.Auth.(auth.Login); ok && r.Method == http.MethodGet && r.URL.Path != "/events" {
+			if s.hasLogin && r.Method == http.MethodGet && r.URL.Path != "/events" {
 				http.Redirect(w, r, "/login/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 				return
 			}
@@ -213,8 +213,7 @@ type sideItem struct {
 func (s *Server) page(r *http.Request, v *viewer, title, where string, active int64) (base, error) {
 	ctx := r.Context()
 	st := s.cfg.Store
-	_, login := s.cfg.Auth.(auth.Login)
-	b := base{Title: title, Context: where, Me: v, CanSignOut: login, Err: r.URL.Query().Get("err"),
+	b := base{Title: title, Context: where, Me: v, CanSignOut: s.hasLogin, Err: r.URL.Query().Get("err"),
 		Styles: s.extStyles, Stream: "/events", Version: Version, V: assetVersion}
 	for _, ext := range s.exts {
 		if t := ext.Title(); t != "" {

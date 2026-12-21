@@ -63,6 +63,7 @@ type Server struct {
 	log          *slog.Logger
 	now          func() time.Time
 	ids          *identityCache
+	hasLogin     bool
 	schemas      *mcp.SchemaCache
 	mux          *http.ServeMux
 	events       store.Notifier
@@ -114,14 +115,17 @@ func New(cfg Config) (*Server, error) {
 	s.mux.Handle("/mcp", s.authenticate(mcpHandler))
 	s.mux.Handle("GET /wake", s.authenticate(http.HandlerFunc(s.serveWake)))
 	s.mux.HandleFunc("GET /yap-wake.mjs", s.serveScript)
-	if rm, ok := cfg.Auth.(auth.ResourceMetadata); ok {
+	if rm, ok := auth.APIProvider(cfg.Auth).(auth.ResourceMetadata); ok {
 		s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(rm.ProtectedResource())
 		})
 	}
 	if l, ok := cfg.Auth.(auth.Login); ok {
-		s.mux.Handle("/login/", http.NewCrossOriginProtection().Handler(l.LoginHandler()))
+		if login := l.LoginHandler(); login != nil {
+			s.hasLogin = true
+			s.mux.Handle("/login/", http.NewCrossOriginProtection().Handler(login))
+		}
 	}
 	s.routeExplorer()
 	s.routeFiles()
@@ -266,13 +270,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 func (s *Server) identify(r *http.Request) (*caller, error) {
 	now := s.now()
 	var key [32]byte
-	// Identities are cached under the Authorization header only. Cookies
-	// may be shared by different people, and a provider that trusts other
-	// headers asks not to be cached at all.
-	cred := r.Header.Get("Authorization")
-	if _, no := s.cfg.Auth.(auth.Uncacheable); no {
-		cred = ""
-	}
+	cred := auth.CredentialKey(s.cfg.Auth, r)
 	if cred != "" {
 		key = sha256.Sum256([]byte(cred))
 		if c, ok := s.ids.get(key, now); ok {

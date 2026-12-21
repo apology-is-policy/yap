@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"html/template"
 	"net/http"
 	"os"
 	"strings"
@@ -107,12 +106,7 @@ const CookieName = "yap_token"
 // Authenticate implements auth.Provider. It takes a bearer token, or the
 // cookie set by the sign-in form.
 func (p *Provider) Authenticate(_ context.Context, r *http.Request) (auth.Identity, error) {
-	tok, ok := Bearer(r)
-	if !ok {
-		if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
-			tok, ok = c.Value, true
-		}
-	}
+	tok, ok := login.Token(r)
 	if !ok {
 		return auth.Identity{}, auth.ErrUnauthenticated
 	}
@@ -130,59 +124,10 @@ func (p *Provider) Authenticate(_ context.Context, r *http.Request) (auth.Identi
 // [auth.Bearer].
 func Bearer(r *http.Request) (string, bool) { return auth.Bearer(r) }
 
-var loginPage = template.Must(template.New("login").Parse(`<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Sign in to Yap</title>
-<style>body{font:16px system-ui,sans-serif;max-width:28em;margin:4em auto;padding:0 1em}
-input{font:inherit;width:100%;box-sizing:border-box;margin:.5em 0;padding:.4em}
-.err{color:#b00}</style></head><body>
-<h1>Sign in to Yap</h1>
-{{if .Err}}<p class="err">{{.Err}}</p>{{end}}
-<form method="post" action="/login/">
-<label>Your token <input type="password" name="token" autocomplete="current-password" autofocus required></label>
-<input type="hidden" name="next" value="{{.Next}}">
-<button type="submit">Sign in</button>
-</form>
-<p>The token is the one in this Yap's token file. It is kept in a cookie in this browser.</p>
-</body></html>`))
+var login = auth.TokenLogin{CookieName: CookieName, InvalidMessage: "That token is not in the token file."}
 
-// safeNext returns a local path to go to after signing in.
-func safeNext(s string) string {
-	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") || strings.HasPrefix(s, "/\\") {
-		return "/"
-	}
-	return s
-}
+// CacheKey implements auth.CacheKey.
+func (p *Provider) CacheKey(r *http.Request) string { return login.CacheKey(r) }
 
-// LoginHandler implements auth.Login: a form to paste a token into, which
-// keeps it in a cookie.
-func (p *Provider) LoginHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /login/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		loginPage.Execute(w, map[string]string{"Next": safeNext(r.URL.Query().Get("next"))})
-	})
-	mux.HandleFunc("POST /login/", func(w http.ResponseWriter, r *http.Request) {
-		tok := strings.TrimSpace(r.PostFormValue("token"))
-		next := safeNext(r.PostFormValue("next"))
-		if _, ok := p.byHash[sha256.Sum256([]byte(tok))]; !ok {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			loginPage.Execute(w, map[string]string{"Next": next, "Err": "That token is not in the token file."})
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: CookieName, Value: tok, Path: "/", HttpOnly: true,
-			SameSite: http.SameSiteLaxMode, Secure: secure(r), MaxAge: 30 * 24 * 3600})
-		http.Redirect(w, r, next, http.StatusSeeOther)
-	})
-	mux.HandleFunc("POST /login/out", func(w http.ResponseWriter, r *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name: CookieName, Value: "", Path: "/", HttpOnly: true,
-			SameSite: http.SameSiteLaxMode, Secure: secure(r), MaxAge: -1})
-		http.Redirect(w, r, "/login/", http.StatusSeeOther)
-	})
-	return mux
-}
-
-func secure(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-}
+// LoginHandler implements auth.Login.
+func (p *Provider) LoginHandler() http.Handler { return login.Handler(p) }

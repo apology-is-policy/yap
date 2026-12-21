@@ -162,3 +162,43 @@ func TestNew(t *testing.T) {
 		t.Errorf("loopback: %v", err)
 	}
 }
+
+func TestTokenLogin(t *testing.T) {
+	e := newEndpoint(t)
+	off := e.provider(t, Config{})
+	if off.LoginHandler() != nil {
+		t.Fatal("login enabled by default")
+	}
+	p := e.provider(t, Config{TokenLogin: true})
+	post := func(token string, status int) *http.Response {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "https://yap.example/login/", strings.NewReader("token="+token+"&next=%2Fr%2Fbuild"))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		p.LoginHandler().ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("got %d, want %d", w.Code, status)
+		}
+		return w.Result()
+	}
+	post("old", 401)
+	res := post("good", 303)
+	c := res.Cookies()[0]
+	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.MaxAge > 3600 || c.MaxAge < 3500 || res.Header.Get("Location") != "/r/build" {
+		t.Fatal("login cookie or redirect")
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(c)
+	if _, err := off.Authenticate(t.Context(), r); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatal("disabled provider read cookie")
+	}
+	if id, err := p.Authenticate(t.Context(), r); err != nil || id.User != "alice" {
+		t.Fatal(id, err)
+	}
+	r.Header.Set("Authorization", "Bearer revoked")
+	if _, err := p.Authenticate(t.Context(), r); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatal("credential fallback")
+	}
+	defer e.stop()()
+	post("good", 503)
+}
